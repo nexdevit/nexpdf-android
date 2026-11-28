@@ -1,4 +1,4 @@
-package com.nexpdf.android
+package com.nexdevit.nexpdf.android
 
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule

@@ -1,4 +1,4 @@
-package com.nexpdf;
+package com.nexdevit.nexpdf;
 
 /**
  * Zero-dependency JNI bridge for NexPDF on Android (arm64-v8a / armeabi-v7a / x86_64)

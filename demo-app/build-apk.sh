@@ -29,8 +29,8 @@ echo "› JNI bridge"
 echo "› Java → dex"
 rm -rf "$OUT/classes" "$OUT/dex" && mkdir -p "$OUT/classes" "$OUT/dex"
 javac --release 11 -nowarn -cp "$PLATFORM" -d "$OUT/classes" \
-  "$APP/src/main/java/com/nexpdf/NexPdfJni.java" "$APP/src/main/java/com/nexpdf/NexPdfLicense.java" \
-  $(find "$APP/src/main/java/com/nexpdf/ui" -name '*.java') \
+  "$APP/src/main/java/com/nexdevit/nexpdf/NexPdfJni.java" "$APP/src/main/java/com/nexdevit/nexpdf/NexPdfLicense.java" \
+  $(find "$APP/src/main/java/com/nexdevit/nexpdf/ui" -name '*.java') \
   $(find "$APP/demo-app/src" -name '*.java')
 "$BT/d8" --release --min-api 24 --lib "$PLATFORM" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
 cp "$OUT/dex/classes.dex" "$STAGE/classes.dex"
@@ -49,5 +49,5 @@ echo "✓ $OUT/NexPDFDemo.apk"
 
 if [ "${1:-}" = "--install" ]; then
   adb install -r "$OUT/NexPDFDemo.apk"
-  adb shell am start -n com.nexpdf.demo/.MainActivity >/dev/null
+  adb shell am start -n com.nexdevit.nexpdf.demo/.MainActivity >/dev/null
 fi

@@ -1,4 +1,4 @@
-package com.nexpdf;
+package com.nexdevit.nexpdf;
 
 import org.json.JSONArray;
 import org.json.JSONObject;

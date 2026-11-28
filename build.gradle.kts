@@ -5,11 +5,11 @@ plugins {
     `maven-publish`
 }
 
-group = "com.nexpdf"
+group = "com.nexdevit"
 version = "0.1.0"
 
 android {
-    namespace = "com.nexpdf.android"
+    namespace = "com.nexdevit.nexpdf.android"
     compileSdk = 35
 
     defaultConfig {

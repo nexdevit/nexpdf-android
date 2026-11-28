@@ -1,4 +1,4 @@
-package com.nexpdf;
+package com.nexdevit.nexpdf;
 
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
@@ -23,8 +23,8 @@ import java.io.InputStream;
  * }</pre>
  */
 public final class NexPdfLicense {
-    /** {@code <meta-data android:name="com.nexpdf.license_key" android:value="NEX2.…"/>} */
-    public static final String META_DATA_KEY = "com.nexpdf.license_key";
+    /** {@code <meta-data android:name="com.nexdevit.nexpdf.license_key" android:value="NEX2.…"/>} */
+    public static final String META_DATA_KEY = "com.nexdevit.nexpdf.license_key";
     /** License file looked up in the app's assets. */
     public static final String ASSET_FILE = "nexpdf_license.xml";
 

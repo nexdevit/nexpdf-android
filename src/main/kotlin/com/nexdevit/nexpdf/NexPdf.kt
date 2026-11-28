@@ -1,6 +1,6 @@
-package com.nexpdf.android
+package com.nexdevit.nexpdf.android
 
-import com.nexpdf.NexPdfDocument
+import com.nexdevit.nexpdf.NexPdfDocument
 import java.io.Closeable
 
 /**

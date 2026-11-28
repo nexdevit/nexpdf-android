@@ -1,4 +1,4 @@
-package com.nexpdf.android
+package com.nexdevit.nexpdf.android
 
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image

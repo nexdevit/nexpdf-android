@@ -1,4 +1,4 @@
-package com.nexpdf.ui;
+package com.nexdevit.nexpdf.ui;
 
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -41,8 +41,8 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import com.nexpdf.NexPdfJni;
-import com.nexpdf.PageView;
+import com.nexdevit.nexpdf.NexPdfJni;
+import com.nexdevit.nexpdf.PageView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -71,7 +71,7 @@ import java.util.TreeSet;
 public class NexPdfReaderActivity extends Activity {
     // ── Public API ─────────────────────────────────────────────────────────
     /** Intent extra: the UI configuration JSON (sdks/ui-config/schema.json). */
-    public static final String EXTRA_CONFIG = "com.nexpdf.ui.CONFIG";
+    public static final String EXTRA_CONFIG = "com.nexdevit.nexpdf.ui.CONFIG";
 
     /** Reader events: documentLoaded, documentChanged, modeChanged, pageChanged, customItemTapped. */
     public interface EventListener { void onEvent(String type, org.json.JSONObject data); }
@@ -566,7 +566,7 @@ public class NexPdfReaderActivity extends Activity {
         setupWindow();
         initStyles();
         // License bound to this app's package name (assets/nexpdf_license.xml).
-        int lic = com.nexpdf.NexPdfLicense.initialize(this);
+        int lic = com.nexdevit.nexpdf.NexPdfLicense.initialize(this);
         if (lic < 0) {
             String why = NexPdfJni.lastError();
             toast(t("license_missing") + (why.isEmpty() ? "" : " (" + why + ")"));

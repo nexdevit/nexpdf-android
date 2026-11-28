@@ -1,14 +1,14 @@
-package com.nexpdf.ui;
+package com.nexdevit.nexpdf.ui;
 
 import android.content.Context;
 import android.util.Log;
 
-import com.nexpdf.NexPdfJni;
+import com.nexdevit.nexpdf.NexPdfJni;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 
-/** On-device check of the extended API. Run: adb shell am start -n com.nexpdf.demo/.MainActivity --ez selftest true */
+/** On-device check of the extended API. Run: adb shell am start -n com.nexdevit.nexpdf.demo/.MainActivity --ez selftest true */
 final class SelfTest {
     private static final String TAG = "NexPdfSelfTest";
     private static int pass, fail;

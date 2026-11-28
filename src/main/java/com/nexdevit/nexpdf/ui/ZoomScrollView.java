@@ -1,4 +1,4 @@
-package com.nexpdf.ui;
+package com.nexdevit.nexpdf.ui;
 
 import android.animation.ValueAnimator;
 import android.content.Context;

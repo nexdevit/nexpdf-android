@@ -1,4 +1,4 @@
-package com.nexpdf.ui;
+package com.nexdevit.nexpdf.ui;
 
 import android.content.Context;
 import android.graphics.Bitmap;
@@ -10,7 +10,7 @@ import android.graphics.Path;
 import android.graphics.RectF;
 import android.view.MotionEvent;
 import android.view.View;
-import com.nexpdf.PageView;
+import com.nexdevit.nexpdf.PageView;
 
 import java.util.ArrayList;
 import java.util.List;

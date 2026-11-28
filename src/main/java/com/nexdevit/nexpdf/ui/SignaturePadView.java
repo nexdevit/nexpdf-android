@@ -1,4 +1,4 @@
-package com.nexpdf.ui;
+package com.nexdevit.nexpdf.ui;
 
 import android.content.Context;
 import android.graphics.Canvas;
@@ -191,7 +191,7 @@ public final class SignaturePadView extends View {
      * Strokes laid out upright on screen in the box ({@code left}, {@code top}, {@code w}, {@code h})
      * of display points, mapped into PDF user space through {@code pv}.
      */
-    static String[] toPdfStrokes(JSONObject sig, com.nexpdf.PageView pv, float left, float top, float w, float h) {
+    static String[] toPdfStrokes(JSONObject sig, com.nexdevit.nexpdf.PageView pv, float left, float top, float w, float h) {
         StringBuilder sb = new StringBuilder();
         JSONArray all = sig.optJSONArray("s");
         if (all != null) {

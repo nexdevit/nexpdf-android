@@ -1,21 +1,22 @@
-# NexPDF for Android (`com.nexpdf:nexpdf-android`)
+# NexPDF for Android (`com.nexdevit:nexpdf-android`)
 
 > This repository holds the open-source (MIT) bindings and viewer components of **NexPDF**, a commercial PDF SDK.
 > The NexPDF engine it calls is proprietary and distributed separately as binaries; viewing works
-> without a key, and every other feature needs a NexPDF license key. Synced from the NexPDF source
-> tree at commit `f43c339`.
+> without a key, and every other feature needs a NexPDF license key. The engine for each release is
+> attached to this repository's [Releases](../../releases). Synced from the NexPDF source tree at
+> commit `1fafee2`.
 
 
 Contents:
 
 - the native engine (arm64-v8a, armeabi-v7a, x86_64);
 - the JNI API (`NexPdfJni`, `NexPdfDocument`) and licensing (`NexPdfLicense`);
-- the ready-made reader, `com.nexpdf.ui.NexPdfReaderActivity`, shared with the Flutter and React Native plugins.
+- the ready-made reader, `com.nexdevit.nexpdf.ui.NexPdfReaderActivity`, shared with the Flutter and React Native plugins.
 
 The reader needs no AndroidX. The minimum SDK is 24.
 
 ```java
-NexPdfLicense.initialize(context);   // reads assets/nexpdf_license.xml or the com.nexpdf.license_key meta-data
+NexPdfLicense.initialize(context);   // reads assets/nexpdf_license.xml or the com.nexdevit.nexpdf.license_key meta-data
 startActivity(NexPdfReaderActivity.intent(context, pdfUri, configJson)); // configJson: shared UI config or null
 
 try (NexPdfDocument doc = NexPdfDocument.openBytes(bytes)) {
@@ -34,7 +35,7 @@ Then, in the app:
 
 ```kotlin
 repositories { maven { url = uri("<NexPDF SDK>/sdks/android/maven") } }   // or mavenLocal()
-dependencies { implementation("com.nexpdf:nexpdf-android:0.1.0") }
+dependencies { implementation("com.nexdevit:nexpdf-android:0.1.0") }
 ```
 
 The Flutter and React Native plugins already look in that repository and in `mavenLocal()`.
