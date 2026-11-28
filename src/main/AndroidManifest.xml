@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- The ready-made reader (com.nexpdf.ui). Apps start it with NexPdfReaderActivity.intent(...). -->
+        <activity
+            android:name="com.nexpdf.ui.NexPdfReaderActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode" />
+    </application>
+</manifest>
