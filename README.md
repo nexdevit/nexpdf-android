@@ -4,7 +4,7 @@
 > The NexPDF engine it calls is proprietary and distributed separately as binaries; viewing works
 > without a key, and every other feature needs a NexPDF license key. The engine for each release is
 > attached to this repository's [Releases](../../releases). Synced from the NexPDF source tree at
-> commit `6b89202`.
+> commit `9ac53e8`.
 
 
 Contents:
@@ -35,7 +35,7 @@ Then, in the app:
 
 ```kotlin
 repositories { maven { url = uri("<NexPDF SDK>/sdks/android/maven") } }   // or mavenLocal()
-dependencies { implementation("com.nexdevit:nexpdf-android:1.0.0") }
+dependencies { implementation("com.nexdevit:nexpdf-android:1.0.1") }
 ```
 
 The Flutter and React Native plugins already look in that repository and in `mavenLocal()`.

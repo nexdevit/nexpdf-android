@@ -94,7 +94,10 @@ public final class NexPdfDocument implements Closeable {
         return NexPdfJni.toDocx(handle());
     }
 
-    /** Finds {@code query}; a JSON array of {@code {page, text, rect}}. */
+    /**
+     * Finds {@code query}; a JSON array of {@code {page, context, llx, lly, urx, ury}}: the 0-based page,
+     * the surrounding text and the match rectangle in PDF points (origin bottom-left).
+     */
     public String searchJson(String query) {
         return NexPdfJni.searchJson(handle(), query);
     }
