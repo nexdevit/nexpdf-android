@@ -1,4 +1,4 @@
-package com.nexdevit.nexpdf.ui;
+package com.nexdevit.nexpdf.demo;
 
 import android.content.Context;
 import android.util.Log;

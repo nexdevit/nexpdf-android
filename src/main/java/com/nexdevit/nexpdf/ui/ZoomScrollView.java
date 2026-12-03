@@ -167,6 +167,45 @@ final class ZoomScrollView extends FrameLayout {
         super.scrollTo(Math.max(0, Math.min(maxScrollX(), x)), Math.max(0, Math.min(maxScrollY(), y)));
     }
 
+    // ── Keeping a focused descendant (a form field being edited) on screen ──
+
+    /** Scrolls so {@code r} (content coordinates) is visible with a small margin; true if it scrolled. */
+    private boolean scrollIntoView(android.graphics.Rect r, boolean immediate) {
+        int margin = Math.round(16 * getResources().getDisplayMetrics().density);
+        int dx = 0, dy = 0;
+        int left = getScrollX(), top = getScrollY(), right = left + getWidth(), bottom = top + getHeight();
+        if (r.bottom + margin > bottom) dy = r.bottom + margin - bottom;
+        if (r.top - margin < top + dy) dy = r.top - margin - top;
+        if (r.right + margin > right) dx = r.right + margin - right;
+        if (r.left - margin < left + dx) dx = r.left - margin - left;
+        if (dx == 0 && dy == 0) return false;
+        if (immediate) scrollTo(left + dx, top + dy); else smoothScrollTo(left + dx, top + dy);
+        return true;
+    }
+
+    @Override
+    public boolean requestChildRectangleOnScreen(View child, android.graphics.Rect rect, boolean immediate) {
+        android.graphics.Rect r = new android.graphics.Rect(rect);
+        r.offset(child.getLeft() - child.getScrollX(), child.getTop() - child.getScrollY());
+        return scrollIntoView(r, immediate);
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        // The keyboard came up (adjustResize): keep the field being edited above it.
+        View focused = findFocus();
+        if (focused != null && focused != this && h < oldh) {
+            post(() -> {
+                if (!focused.isAttachedToWindow()) return;
+                android.graphics.Rect r = new android.graphics.Rect();
+                focused.getDrawingRect(r);
+                offsetDescendantRectToMyCoords(focused, r);
+                scrollIntoView(r, false);
+            });
+        }
+    }
+
     @Override
     protected void onScrollChanged(int l, int t, int oldl, int oldt) {
         super.onScrollChanged(l, t, oldl, oldt);

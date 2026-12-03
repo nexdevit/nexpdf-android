@@ -1,44 +1,110 @@
+/* Hand-written JNI bridge (class NexPdfJni).
+ *
+ * Conventions, shared with the generated bridge (nexpdf_generated_jni.c):
+ *  - Strings travel as UTF-8 byte arrays in both directions, never as jstring: JNI's
+ *    GetStringUTFChars / NewStringUTF use Modified UTF-8, which mangles 4-byte characters and
+ *    U+0000. Java passes NUL-terminated arrays (Gen.cstr); a null array is a NULL C string. Strings
+ *    come back as byte arrays without the NUL; NULL from the engine is a null array.
+ *  - Every JNI allocation is checked. When one fails an OutOfMemoryError is pending: no further JNI
+ *    call is made except releases, engine buffers are still freed, and the Java caller sees the
+ *    exception.
+ *  - Engine buffers (NexPdfBytes, char *) are always freed, whatever happens on the Java side. */
 #include <jni.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include "nexpdf.h"
 
-static jbyteArray bytes_to_jbytearray(JNIEnv *env, NexPdfBytes buf) {
-    if (!buf.ptr || buf.len == 0) {
-        return (*env)->NewByteArray(env, 0);
-    }
-    jbyteArray arr = (*env)->NewByteArray(env, (jsize)buf.len);
-    (*env)->SetByteArrayRegion(env, arr, 0, (jsize)buf.len, (const jbyte *)buf.ptr);
-    nexpdf_free_bytes(buf);
+static void throw_oom(JNIEnv *env, const char *what) {
+    if ((*env)->ExceptionCheck(env)) return;
+    jclass c = (*env)->FindClass(env, "java/lang/OutOfMemoryError");
+    if (c) { (*env)->ThrowNew(env, c, what); (*env)->DeleteLocalRef(env, c); }
+}
+
+/* Copies n bytes into a new Java array; NULL (with an exception pending) on failure. */
+static jbyteArray new_bytes(JNIEnv *env, const void *p, size_t n) {
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    if (n > (size_t)INT32_MAX) { throw_oom(env, "NexPDF result larger than a Java array"); return NULL; }
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)n);
+    if (!arr) return NULL; /* OutOfMemoryError pending */
+    if (n) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)n, (const jbyte *)p);
     return arr;
 }
 
-static jstring take_jstring(JNIEnv *env, char *s) {
-    if (!s) return (*env)->NewStringUTF(env, "");
-    jstring out = (*env)->NewStringUTF(env, s);
+/* Engine bytes -> Java byte[] (empty when the engine returned none); the engine buffer is always freed. */
+static jbyteArray bytes_to_jbytearray(JNIEnv *env, NexPdfBytes buf) {
+    jbyteArray arr = new_bytes(env, buf.ptr, buf.ptr ? buf.len : 0);
+    if (buf.ptr) nexpdf_free_bytes(buf);
+    return arr;
+}
+
+/* Engine UTF-8 string -> Java byte[] (null for NULL); the engine string is always freed. */
+static jbyteArray take_string(JNIEnv *env, char *s) {
+    if (!s) return NULL;
+    jbyteArray out = new_bytes(env, s, strlen(s));
     nexpdf_free_string(s);
     return out;
 }
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_version(JNIEnv *env, jclass cls) {
+/* NUL-terminated copy of a Java UTF-8 byte array (null array -> NULL); free with str_release.
+ * NULL with an OutOfMemoryError pending when the copy cannot be made (STR_FAILED). */
+static const char *str_get(JNIEnv *env, jbyteArray s) {
+    if (!s || (*env)->ExceptionCheck(env)) return NULL;
+    jsize n = (*env)->GetArrayLength(env, s);
+    char *c = malloc((size_t)n + 1);
+    if (!c) { throw_oom(env, "NexPDF string argument"); return NULL; }
+    if (n) (*env)->GetByteArrayRegion(env, s, 0, n, (jbyte *)c);
+    c[n] = 0;
+    return c;
+}
+static void str_release(JNIEnv *env, jbyteArray s, const char *c) {
+    (void)env; (void)s;
+    free((void *)c);
+}
+/* A string argument that was given but could not be copied. */
+#define STR_FAILED(s, c) ((s) != NULL && (c) == NULL)
+
+/* A Java byte[] pinned for one call (null array -> NULL pointer, length 0). JB_FAILED when the
+ * array was given but could not be pinned (OutOfMemoryError pending): do not call the engine. */
+typedef struct { jbyteArray arr; jbyte *ptr; jsize len; } JBytes;
+static JBytes jbytes_get(JNIEnv *env, jbyteArray a) {
+    JBytes b = { a, NULL, 0 };
+    if (a && !(*env)->ExceptionCheck(env)) {
+        b.len = (*env)->GetArrayLength(env, a);
+        b.ptr = (*env)->GetByteArrayElements(env, a, NULL);
+        if (!b.ptr) b.len = 0;
+    }
+    return b;
+}
+static void jbytes_release(JNIEnv *env, JBytes b) {
+    if (b.arr && b.ptr) (*env)->ReleaseByteArrayElements(env, b.arr, b.ptr, JNI_ABORT);
+}
+#define JB(b) ((const uint8_t *)(b).ptr), ((size_t)(b).len)
+#define JB_FAILED(b) ((b).arr != NULL && (b).ptr == NULL)
+/* True when an argument could not be converted: an exception is pending, skip the engine call. */
+#define PENDING() ((*env)->ExceptionCheck(env))
+static const NexPdfBytes NO_BYTES = { NULL, 0 };
+
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nVersion(JNIEnv *env, jclass cls) {
     (void)cls;
-    return (*env)->NewStringUTF(env, nexpdf_version());
+    const char *v = nexpdf_version(); /* static, not freed */
+    return v ? new_bytes(env, v, strlen(v)) : NULL;
 }
 
 JNIEXPORT jlong JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_openBytes(JNIEnv *env, jclass cls, jbyteArray data) {
     (void)cls;
-    jsize len = (*env)->GetArrayLength(env, data);
-    jbyte *bytes = (*env)->GetByteArrayElements(env, data, NULL);
-    NexPdfDocument *doc = nexpdf_open_bytes((const uint8_t *)bytes, (size_t)len);
-    (*env)->ReleaseByteArrayElements(env, data, bytes, JNI_ABORT);
+    JBytes b = jbytes_get(env, data);
+    if (JB_FAILED(b)) return 0;
+    NexPdfDocument *doc = PENDING() ? NULL : nexpdf_open_bytes(JB(b));
+    jbytes_release(env, b);
     return (jlong)(uintptr_t)doc;
 }
 
-JNIEXPORT jlong JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_fromHtml(JNIEnv *env, jclass cls, jstring html) {
+JNIEXPORT jlong JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nFromHtml(JNIEnv *env, jclass cls, jbyteArray html) {
     (void)cls;
-    const char *cstr = (*env)->GetStringUTFChars(env, html, NULL);
-    NexPdfDocument *doc = nexpdf_from_html(cstr);
-    (*env)->ReleaseStringUTFChars(env, html, cstr);
+    const char *cstr = str_get(env, html);
+    NexPdfDocument *doc = PENDING() ? NULL : nexpdf_from_html(cstr);
+    str_release(env, html, cstr);
     return (jlong)(uintptr_t)doc;
 }
 
@@ -57,19 +123,19 @@ JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_pageCount(JNIEnv *env,
     return (jint)nexpdf_page_count((const NexPdfDocument *)(uintptr_t)handle);
 }
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_extractPageText(JNIEnv *env, jclass cls, jlong handle, jint page) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nExtractPageText(JNIEnv *env, jclass cls, jlong handle, jint page) {
     (void)cls;
-    return take_jstring(env, nexpdf_extract_page_text((const NexPdfDocument *)(uintptr_t)handle, (size_t)page));
+    return take_string(env, nexpdf_extract_page_text((const NexPdfDocument *)(uintptr_t)handle, (size_t)page));
 }
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_extractMarkdown(JNIEnv *env, jclass cls, jlong handle) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nExtractMarkdown(JNIEnv *env, jclass cls, jlong handle) {
     (void)cls;
-    return take_jstring(env, nexpdf_extract_markdown((const NexPdfDocument *)(uintptr_t)handle));
+    return take_string(env, nexpdf_extract_markdown((const NexPdfDocument *)(uintptr_t)handle));
 }
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_toJson(JNIEnv *env, jclass cls, jlong handle) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nToJson(JNIEnv *env, jclass cls, jlong handle) {
     (void)cls;
-    return take_jstring(env, nexpdf_to_json((const NexPdfDocument *)(uintptr_t)handle));
+    return take_string(env, nexpdf_to_json((const NexPdfDocument *)(uintptr_t)handle));
 }
 
 JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_toDocx(JNIEnv *env, jclass cls, jlong handle) {
@@ -90,11 +156,10 @@ JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_toPptx(JNIEnv *e
 JNIEXPORT jlong JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_openOffice(JNIEnv *env, jclass cls, jbyteArray data) {
     (void)cls;
     if (data == NULL) return 0;
-    jsize len = (*env)->GetArrayLength(env, data);
-    jbyte *buf = (*env)->GetByteArrayElements(env, data, NULL);
-    if (buf == NULL) return 0;
-    NexPdfDocument *doc = nexpdf_open_office((const uint8_t *)buf, (size_t)len);
-    (*env)->ReleaseByteArrayElements(env, data, buf, JNI_ABORT);
+    JBytes b = jbytes_get(env, data);
+    if (JB_FAILED(b)) return 0;
+    NexPdfDocument *doc = PENDING() ? NULL : nexpdf_open_office(JB(b));
+    jbytes_release(env, b);
     return (jlong)(uintptr_t)doc;
 }
 
@@ -103,21 +168,21 @@ JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_renderPagePng(JN
     return bytes_to_jbytearray(env, nexpdf_render_page_png((const NexPdfDocument *)(uintptr_t)handle, (size_t)page, (double)dpi));
 }
 
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_addWatermark(JNIEnv *env, jclass cls, jlong handle, jstring text) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAddWatermark(JNIEnv *env, jclass cls, jlong handle, jbyteArray text) {
     (void)cls;
-    const char *cstr = (*env)->GetStringUTFChars(env, text, NULL);
-    int32_t ok = nexpdf_add_watermark((NexPdfDocument *)(uintptr_t)handle, cstr);
-    (*env)->ReleaseStringUTFChars(env, text, cstr);
+    const char *cstr = str_get(env, text);
+    int32_t ok = PENDING() ? 0 : nexpdf_add_watermark((NexPdfDocument *)(uintptr_t)handle, cstr);
+    str_release(env, text, cstr);
     return ok != 0 ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_encryptAes256(JNIEnv *env, jclass cls, jlong handle, jstring u, jstring o) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nEncryptAes256(JNIEnv *env, jclass cls, jlong handle, jbyteArray u, jbyteArray o) {
     (void)cls;
-    const char *cu = (*env)->GetStringUTFChars(env, u, NULL);
-    const char *co = (*env)->GetStringUTFChars(env, o, NULL);
-    int32_t ok = nexpdf_encrypt_aes256((NexPdfDocument *)(uintptr_t)handle, cu, co);
-    (*env)->ReleaseStringUTFChars(env, u, cu);
-    (*env)->ReleaseStringUTFChars(env, o, co);
+    const char *cu = str_get(env, u);
+    const char *co = str_get(env, o);
+    int32_t ok = PENDING() ? 0 : nexpdf_encrypt_aes256((NexPdfDocument *)(uintptr_t)handle, cu, co);
+    str_release(env, u, cu);
+    str_release(env, o, co);
     return ok != 0 ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -171,74 +236,74 @@ JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_renderThumbPng(J
     return bytes_to_jbytearray(env, nexpdf_render_thumb_png((const NexPdfDocument *)(uintptr_t)handle, (size_t)page, (uint32_t)maxDim));
 }
 
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_addAnnotation(
-    JNIEnv *env, jclass cls, jlong handle, jint page, jstring kind, jstring colorHex,
-    jdouble opacity, jstring contents, jdouble llx, jdouble lly, jdouble urx, jdouble ury
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAddAnnotation(
+    JNIEnv *env, jclass cls, jlong handle, jint page, jbyteArray kind, jbyteArray colorHex,
+    jdouble opacity, jbyteArray contents, jdouble llx, jdouble lly, jdouble urx, jdouble ury
 ) {
     (void)cls;
-    const char *ck = (*env)->GetStringUTFChars(env, kind, NULL);
-    const char *cc = (*env)->GetStringUTFChars(env, colorHex, NULL);
-    const char *ct = (*env)->GetStringUTFChars(env, contents, NULL);
-    int32_t ok = nexpdf_add_annotation((NexPdfDocument *)(uintptr_t)handle, (size_t)page, ck, cc, opacity, ct, llx, lly, urx, ury);
-    (*env)->ReleaseStringUTFChars(env, kind, ck);
-    (*env)->ReleaseStringUTFChars(env, colorHex, cc);
-    (*env)->ReleaseStringUTFChars(env, contents, ct);
+    const char *ck = str_get(env, kind);
+    const char *cc = str_get(env, colorHex);
+    const char *ct = str_get(env, contents);
+    int32_t ok = PENDING() ? 0 : nexpdf_add_annotation((NexPdfDocument *)(uintptr_t)handle, (size_t)page, ck, cc, opacity, ct, llx, lly, urx, ury);
+    str_release(env, kind, ck);
+    str_release(env, colorHex, cc);
+    str_release(env, contents, ct);
     return ok != 0 ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_addInk(
-    JNIEnv *env, jclass cls, jlong handle, jint page, jstring colorHex,
-    jdouble strokeWidth, jdouble opacity, jstring coords
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAddInk(
+    JNIEnv *env, jclass cls, jlong handle, jint page, jbyteArray colorHex,
+    jdouble strokeWidth, jdouble opacity, jbyteArray coords
 ) {
     (void)cls;
-    const char *cc = (*env)->GetStringUTFChars(env, colorHex, NULL);
-    const char *co = (*env)->GetStringUTFChars(env, coords, NULL);
-    int32_t ok = nexpdf_add_ink((NexPdfDocument *)(uintptr_t)handle, (size_t)page, cc, strokeWidth, opacity, co);
-    (*env)->ReleaseStringUTFChars(env, colorHex, cc);
-    (*env)->ReleaseStringUTFChars(env, coords, co);
+    const char *cc = str_get(env, colorHex);
+    const char *co = str_get(env, coords);
+    int32_t ok = PENDING() ? 0 : nexpdf_add_ink((NexPdfDocument *)(uintptr_t)handle, (size_t)page, cc, strokeWidth, opacity, co);
+    str_release(env, colorHex, cc);
+    str_release(env, coords, co);
     return ok != 0 ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_searchJson(JNIEnv *env, jclass cls, jlong handle, jstring query) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nSearchJson(JNIEnv *env, jclass cls, jlong handle, jbyteArray query) {
     (void)cls;
-    const char *cq = (*env)->GetStringUTFChars(env, query, NULL);
-    char *res = nexpdf_search_json((const NexPdfDocument *)(uintptr_t)handle, cq);
-    (*env)->ReleaseStringUTFChars(env, query, cq);
-    return take_jstring(env, res);
+    const char *cq = str_get(env, query);
+    char *res = PENDING() ? NULL : nexpdf_search_json((const NexPdfDocument *)(uintptr_t)handle, cq);
+    str_release(env, query, cq);
+    return take_string(env, res);
 }
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_pageBlocksJson(JNIEnv *env, jclass cls, jlong handle, jint page) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nPageBlocksJson(JNIEnv *env, jclass cls, jlong handle, jint page) {
     (void)cls;
-    return take_jstring(env, nexpdf_page_blocks_json((const NexPdfDocument *)(uintptr_t)handle, (size_t)page));
+    return take_string(env, nexpdf_page_blocks_json((const NexPdfDocument *)(uintptr_t)handle, (size_t)page));
 }
 
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_editTextBlock(
-    JNIEnv *env, jclass cls, jlong handle, jint page, jstring text, jstring colorHex,
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nEditTextBlock(
+    JNIEnv *env, jclass cls, jlong handle, jint page, jbyteArray text, jbyteArray colorHex,
     jdouble fontSize, jboolean bold, jboolean italic, jboolean replaceExisting,
     jdouble llx, jdouble lly, jdouble urx, jdouble ury
 ) {
     (void)cls;
-    const char *ct = (*env)->GetStringUTFChars(env, text, NULL);
-    const char *cc = (*env)->GetStringUTFChars(env, colorHex, NULL);
-    int32_t ok = nexpdf_edit_text_block(
+    const char *ct = str_get(env, text);
+    const char *cc = str_get(env, colorHex);
+    int32_t ok = PENDING() ? 0 : nexpdf_edit_text_block(
         (NexPdfDocument *)(uintptr_t)handle, (size_t)page, ct, cc, fontSize,
         bold ? 1 : 0, italic ? 1 : 0, replaceExisting ? 1 : 0, llx, lly, urx, ury
     );
-    (*env)->ReleaseStringUTFChars(env, text, ct);
-    (*env)->ReleaseStringUTFChars(env, colorHex, cc);
+    str_release(env, text, ct);
+    str_release(env, colorHex, cc);
     return ok != 0 ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_addFormField(
-    JNIEnv *env, jclass cls, jlong handle, jint page, jstring kind, jstring name,
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAddFormField(
+    JNIEnv *env, jclass cls, jlong handle, jint page, jbyteArray kind, jbyteArray name,
     jdouble llx, jdouble lly, jdouble urx, jdouble ury
 ) {
     (void)cls;
-    const char *ck = (*env)->GetStringUTFChars(env, kind, NULL);
-    const char *cn = (*env)->GetStringUTFChars(env, name, NULL);
-    int32_t ok = nexpdf_add_form_field((NexPdfDocument *)(uintptr_t)handle, (size_t)page, ck, cn, llx, lly, urx, ury);
-    (*env)->ReleaseStringUTFChars(env, kind, ck);
-    (*env)->ReleaseStringUTFChars(env, name, cn);
+    const char *ck = str_get(env, kind);
+    const char *cn = str_get(env, name);
+    int32_t ok = PENDING() ? 0 : nexpdf_add_form_field((NexPdfDocument *)(uintptr_t)handle, (size_t)page, ck, cn, llx, lly, urx, ury);
+    str_release(env, kind, ck);
+    str_release(env, name, cn);
     return ok != 0 ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -250,27 +315,27 @@ JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_applyRedaction(
     return nexpdf_apply_redaction((NexPdfDocument *)(uintptr_t)handle, (size_t)page, llx, lly, urx, ury, fillWhite ? 1 : 0) != 0 ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_redactMatches(
-    JNIEnv *env, jclass cls, jlong handle, jstring query, jint mode, jboolean fillWhite
+JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nRedactMatches(
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray query, jint mode, jboolean fillWhite
 ) {
     (void)cls;
     if (query == NULL) return -1;
-    const char *q = (*env)->GetStringUTFChars(env, query, NULL);
+    const char *q = str_get(env, query);
     if (q == NULL) return -1;
-    int32_t n = nexpdf_redact_matches((NexPdfDocument *)(uintptr_t)handle, q, mode, fillWhite ? 1 : 0);
-    (*env)->ReleaseStringUTFChars(env, query, q);
+    int32_t n = PENDING() ? -1 : nexpdf_redact_matches((NexPdfDocument *)(uintptr_t)handle, q, mode, fillWhite ? 1 : 0);
+    str_release(env, query, q);
     return n;
 }
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_autoTag(
-    JNIEnv *env, jclass cls, jlong handle, jstring lang, jboolean force
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAutoTag(
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray lang, jboolean force
 ) {
     (void)cls;
-    const char *l = lang != NULL ? (*env)->GetStringUTFChars(env, lang, NULL) : NULL;
-    char *json = nexpdf_auto_tag((NexPdfDocument *)(uintptr_t)handle, l, force ? 1 : 0);
-    if (l != NULL) (*env)->ReleaseStringUTFChars(env, lang, l);
+    const char *l = lang != NULL ? str_get(env, lang) : NULL;
+    char *json = PENDING() ? NULL : nexpdf_auto_tag((NexPdfDocument *)(uintptr_t)handle, l, force ? 1 : 0);
+    if (l != NULL) str_release(env, lang, l);
     if (json == NULL) return NULL;
-    return take_jstring(env, json);
+    return take_string(env, json);
 }
 
 JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_insertImagePages(
@@ -278,11 +343,10 @@ JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_insertImagePages(
 ) {
     (void)cls;
     if (data == NULL) return -1;
-    jsize len = (*env)->GetArrayLength(env, data);
-    jbyte *bytes = (*env)->GetByteArrayElements(env, data, NULL);
-    if (bytes == NULL) return -1;
-    int32_t n = nexpdf_insert_image_pages((NexPdfDocument *)(uintptr_t)handle, (size_t)index, (const uint8_t *)bytes, (size_t)len);
-    (*env)->ReleaseByteArrayElements(env, data, bytes, JNI_ABORT);
+    JBytes b = jbytes_get(env, data);
+    if (JB_FAILED(b)) return -1;
+    int32_t n = PENDING() ? -1 : nexpdf_insert_image_pages((NexPdfDocument *)(uintptr_t)handle, (size_t)index, JB(b));
+    jbytes_release(env, b);
     return n;
 }
 
@@ -291,27 +355,27 @@ JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_duplicatePage(JNIE
     return nexpdf_duplicate_page((NexPdfDocument *)(uintptr_t)handle, (size_t)page) != 0 ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_addLine(
-    JNIEnv *env, jclass cls, jlong handle, jint page, jstring kind, jstring colorHex,
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAddLine(
+    JNIEnv *env, jclass cls, jlong handle, jint page, jbyteArray kind, jbyteArray colorHex,
     jdouble opacity, jdouble strokeWidth, jdouble x1, jdouble y1, jdouble x2, jdouble y2
 ) {
     (void)cls;
-    const char *ck = (*env)->GetStringUTFChars(env, kind, NULL);
-    const char *cc = (*env)->GetStringUTFChars(env, colorHex, NULL);
-    int32_t ok = nexpdf_add_line((NexPdfDocument *)(uintptr_t)handle, (size_t)page, ck, cc, opacity, strokeWidth, x1, y1, x2, y2);
-    (*env)->ReleaseStringUTFChars(env, kind, ck);
-    (*env)->ReleaseStringUTFChars(env, colorHex, cc);
+    const char *ck = str_get(env, kind);
+    const char *cc = str_get(env, colorHex);
+    int32_t ok = PENDING() ? 0 : nexpdf_add_line((NexPdfDocument *)(uintptr_t)handle, (size_t)page, ck, cc, opacity, strokeWidth, x1, y1, x2, y2);
+    str_release(env, kind, ck);
+    str_release(env, colorHex, cc);
     return ok != 0 ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_pageViewJson(JNIEnv *env, jclass cls, jlong handle, jint page) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nPageViewJson(JNIEnv *env, jclass cls, jlong handle, jint page) {
     (void)cls;
-    return take_jstring(env, nexpdf_page_view_json((const NexPdfDocument *)(uintptr_t)handle, (size_t)page));
+    return take_string(env, nexpdf_page_view_json((const NexPdfDocument *)(uintptr_t)handle, (size_t)page));
 }
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_annotationsJson(JNIEnv *env, jclass cls, jlong handle, jint page) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAnnotationsJson(JNIEnv *env, jclass cls, jlong handle, jint page) {
     (void)cls;
-    return take_jstring(env, nexpdf_annotations_json((const NexPdfDocument *)(uintptr_t)handle, (size_t)page));
+    return take_string(env, nexpdf_annotations_json((const NexPdfDocument *)(uintptr_t)handle, (size_t)page));
 }
 
 JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_removeAnnotation(
@@ -331,98 +395,91 @@ JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_moveAnnotation(
 }
 
 /* ---- Licensing ---- */
-JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_licenseActivate(JNIEnv *env, jclass cls, jstring key, jstring platform, jstring appId) {
+JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nLicenseActivate(JNIEnv *env, jclass cls, jbyteArray key, jbyteArray platform, jbyteArray appId) {
     (void)cls;
     if (!key || !platform || !appId) return -1;
-    const char *k = (*env)->GetStringUTFChars(env, key, NULL);
-    const char *p = (*env)->GetStringUTFChars(env, platform, NULL);
-    const char *a = (*env)->GetStringUTFChars(env, appId, NULL);
-    int32_t rc = nexpdf_license_activate(k, p, a);
-    (*env)->ReleaseStringUTFChars(env, key, k);
-    (*env)->ReleaseStringUTFChars(env, platform, p);
-    (*env)->ReleaseStringUTFChars(env, appId, a);
+    const char *k = str_get(env, key);
+    const char *p = str_get(env, platform);
+    const char *a = str_get(env, appId);
+    int32_t rc = PENDING() ? -1 : nexpdf_license_activate(k, p, a);
+    str_release(env, key, k);
+    str_release(env, platform, p);
+    str_release(env, appId, a);
     return (jint)rc;
 }
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_licenseStatusJson(JNIEnv *env, jclass cls) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nLicenseStatusJson(JNIEnv *env, jclass cls) {
     (void)cls;
-    return take_jstring(env, nexpdf_license_status_json());
+    return take_string(env, nexpdf_license_status_json());
 }
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_lastError(JNIEnv *env, jclass cls) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nLastError(JNIEnv *env, jclass cls) {
     (void)cls;
-    return take_jstring(env, nexpdf_last_error());
+    return take_string(env, nexpdf_last_error());
 }
 
 /* ---- Extended API ---------------------------------------------------------------------- */
 #define DOC(h) ((NexPdfDocument *)(uintptr_t)(h))
 #define CDOC(h) ((const NexPdfDocument *)(uintptr_t)(h))
 
-/* UTF-8 view of a Java string (NULL stays NULL); release with str_release. */
-static const char *str_get(JNIEnv *env, jstring s) {
-    return s ? (*env)->GetStringUTFChars(env, s, NULL) : NULL;
-}
-static void str_release(JNIEnv *env, jstring s, const char *c) {
-    if (s && c) (*env)->ReleaseStringUTFChars(env, s, c);
-}
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_exportXfdf(JNIEnv *env, jclass cls, jlong h) {
-    (void)cls; return take_jstring(env, nexpdf_export_xfdf(CDOC(h)));
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nExportXfdf(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_export_xfdf(CDOC(h)));
 }
-JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_importXfdf(JNIEnv *env, jclass cls, jlong h, jstring xfdf) {
-    (void)cls; const char *x = str_get(env, xfdf); jint r = nexpdf_import_xfdf(DOC(h), x); str_release(env, xfdf, x); return r;
+JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nImportXfdf(JNIEnv *env, jclass cls, jlong h, jbyteArray xfdf) {
+    (void)cls; const char *x = str_get(env, xfdf); jint r = PENDING() ? -1 : nexpdf_import_xfdf(DOC(h), x); str_release(env, xfdf, x); return r;
 }
 JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_flattenAnnotations(JNIEnv *env, jclass cls, jlong h, jint page) {
     (void)env; (void)cls; return nexpdf_flatten_annotations(DOC(h), page);
 }
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_setAnnotationContents(JNIEnv *env, jclass cls, jlong h, jint num, jint gen, jstring contents) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nSetAnnotationContents(JNIEnv *env, jclass cls, jlong h, jint num, jint gen, jbyteArray contents) {
     (void)cls; const char *t = str_get(env, contents);
-    jboolean r = nexpdf_set_annotation_contents(DOC(h), (uint32_t)num, (uint16_t)gen, t) == 1;
+    jboolean r = !PENDING() && nexpdf_set_annotation_contents(DOC(h), (uint32_t)num, (uint16_t)gen, t) == 1;
     str_release(env, contents, t); return r;
 }
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_formFieldsJson(JNIEnv *env, jclass cls, jlong h) {
-    (void)cls; return take_jstring(env, nexpdf_form_fields_json(CDOC(h)));
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nFormFieldsJson(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_form_fields_json(CDOC(h)));
 }
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_fillFormField(JNIEnv *env, jclass cls, jlong h, jstring name, jstring value) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nFillFormField(JNIEnv *env, jclass cls, jlong h, jbyteArray name, jbyteArray value) {
     (void)cls; const char *n = str_get(env, name), *v = str_get(env, value);
-    jboolean r = nexpdf_fill_form_field(DOC(h), n, v) == 1;
+    jboolean r = !PENDING() && nexpdf_fill_form_field(DOC(h), n, v) == 1;
     str_release(env, name, n); str_release(env, value, v); return r;
 }
 JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_flattenForms(JNIEnv *env, jclass cls, jlong h) {
     (void)env; (void)cls; return nexpdf_flatten_forms(DOC(h));
 }
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_exportFormJson(JNIEnv *env, jclass cls, jlong h) {
-    (void)cls; return take_jstring(env, nexpdf_export_form_json(CDOC(h)));
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nExportFormJson(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_export_form_json(CDOC(h)));
 }
-JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_importFormJson(JNIEnv *env, jclass cls, jlong h, jstring json) {
-    (void)cls; const char *j = str_get(env, json); jint r = nexpdf_import_form_json(DOC(h), j); str_release(env, json, j); return r;
+JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nImportFormJson(JNIEnv *env, jclass cls, jlong h, jbyteArray json) {
+    (void)cls; const char *j = str_get(env, json); jint r = PENDING() ? -1 : nexpdf_import_form_json(DOC(h), j); str_release(env, json, j); return r;
 }
 
 JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_recalculateForms(JNIEnv *env, jclass cls, jlong h) {
     (void)env; (void)cls; return nexpdf_recalculate_forms(DOC(h));
 }
-JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_exportFormFdf(JNIEnv *env, jclass cls, jlong h, jstring pdfName) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nExportFormFdf(JNIEnv *env, jclass cls, jlong h, jbyteArray pdfName) {
     (void)cls; const char *n = str_get(env, pdfName);
-    NexPdfBytes b = nexpdf_export_form_fdf(CDOC(h), n);
+    NexPdfBytes b = PENDING() ? NO_BYTES : nexpdf_export_form_fdf(CDOC(h), n);
     str_release(env, pdfName, n); return bytes_to_jbytearray(env, b);
 }
 JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_importFormFdf(JNIEnv *env, jclass cls, jlong h, jbyteArray data) {
     (void)cls;
     if (!data) return -1;
-    jsize len = (*env)->GetArrayLength(env, data);
-    jbyte *b = (*env)->GetByteArrayElements(env, data, NULL);
-    jint r = nexpdf_import_form_fdf(DOC(h), (const uint8_t *)b, (size_t)len);
-    (*env)->ReleaseByteArrayElements(env, data, b, JNI_ABORT);
+    JBytes b = jbytes_get(env, data);
+    if (JB_FAILED(b)) return -1;
+    jint r = PENDING() ? -1 : nexpdf_import_form_fdf(DOC(h), JB(b));
+    jbytes_release(env, b);
     return r;
 }
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_exportFormXfdf(JNIEnv *env, jclass cls, jlong h, jstring pdfName) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nExportFormXfdf(JNIEnv *env, jclass cls, jlong h, jbyteArray pdfName) {
     (void)cls; const char *n = str_get(env, pdfName);
-    jstring r = take_jstring(env, nexpdf_export_form_xfdf(CDOC(h), n));
+    jbyteArray r = take_string(env, PENDING() ? NULL : nexpdf_export_form_xfdf(CDOC(h), n));
     str_release(env, pdfName, n); return r;
 }
-JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_importFormXfdf(JNIEnv *env, jclass cls, jlong h, jstring xfdf) {
-    (void)cls; const char *x = str_get(env, xfdf); jint r = nexpdf_import_form_xfdf(DOC(h), x); str_release(env, xfdf, x); return r;
+JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nImportFormXfdf(JNIEnv *env, jclass cls, jlong h, jbyteArray xfdf) {
+    (void)cls; const char *x = str_get(env, xfdf); jint r = PENDING() ? -1 : nexpdf_import_form_xfdf(DOC(h), x); str_release(env, xfdf, x); return r;
 }
 
 JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_appendDocument(JNIEnv *env, jclass cls, jlong h, jlong other) {
@@ -432,10 +489,11 @@ JNIEXPORT jlong JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_extractPages(JNIEnv *
     (void)cls;
     if (!indices) return 0;
     jsize n = (*env)->GetArrayLength(env, indices);
-    jint *src = (*env)->GetIntArrayElements(env, indices, NULL);
     size_t count = (size_t)n;
     uint32_t *buf = malloc(count ? count * sizeof(uint32_t) : 1);
-    if (!buf) { (*env)->ReleaseIntArrayElements(env, indices, src, JNI_ABORT); return 0; }
+    if (!buf) { throw_oom(env, "NexPDF page list"); return 0; }
+    jint *src = (*env)->GetIntArrayElements(env, indices, NULL);
+    if (!src) { free(buf); return 0; } /* OutOfMemoryError pending */
     for (size_t i = 0; i < count; i++) buf[i] = (uint32_t)src[i];
     (*env)->ReleaseIntArrayElements(env, indices, src, JNI_ABORT);
     jlong out = (jlong)(uintptr_t)nexpdf_extract_pages(CDOC(h), buf, count);
@@ -449,266 +507,537 @@ JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_cropPage(JNIEnv *e
     (void)env; (void)cls; return nexpdf_crop_page(DOC(h), (size_t)page, llx, lly, urx, ury) == 1;
 }
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_outlinesJson(JNIEnv *env, jclass cls, jlong h) {
-    (void)cls; return take_jstring(env, nexpdf_outlines_json(CDOC(h)));
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nOutlinesJson(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_outlines_json(CDOC(h)));
 }
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_setOutlinesJson(JNIEnv *env, jclass cls, jlong h, jstring json) {
-    (void)cls; const char *j = str_get(env, json); jboolean r = nexpdf_set_outlines_json(DOC(h), j) == 1; str_release(env, json, j); return r;
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nSetOutlinesJson(JNIEnv *env, jclass cls, jlong h, jbyteArray json) {
+    (void)cls; const char *j = str_get(env, json); jboolean r = !PENDING() && nexpdf_set_outlines_json(DOC(h), j) == 1; str_release(env, json, j); return r;
 }
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_layersJson(JNIEnv *env, jclass cls, jlong h) {
-    (void)cls; return take_jstring(env, nexpdf_layers_json(CDOC(h)));
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nLayersJson(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_layers_json(CDOC(h)));
 }
 JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_setLayerVisible(JNIEnv *env, jclass cls, jlong h, jint num, jint gen, jboolean visible) {
     (void)env; (void)cls; return nexpdf_set_layer_visible(DOC(h), (uint32_t)num, (uint16_t)gen, visible ? 1 : 0) == 1;
 }
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_metadataJson(JNIEnv *env, jclass cls, jlong h) {
-    (void)cls; return take_jstring(env, nexpdf_metadata_json(CDOC(h)));
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nMetadataJson(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_metadata_json(CDOC(h)));
 }
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_setMetadata(JNIEnv *env, jclass cls, jlong h, jstring title, jstring author, jstring subject, jstring keywords) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nSetMetadata(JNIEnv *env, jclass cls, jlong h, jbyteArray title, jbyteArray author, jbyteArray subject, jbyteArray keywords) {
     (void)cls;
     const char *t = str_get(env, title), *a = str_get(env, author), *s = str_get(env, subject), *k = str_get(env, keywords);
-    jboolean r = nexpdf_set_metadata(DOC(h), t, a, s, k) == 1;
+    jboolean r = !PENDING() && nexpdf_set_metadata(DOC(h), t, a, s, k) == 1;
     str_release(env, title, t); str_release(env, author, a); str_release(env, subject, s); str_release(env, keywords, k);
     return r;
 }
 
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_encryptWithPermissions(JNIEnv *env, jclass cls, jlong h, jstring user, jstring owner, jint perms) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nEncryptWithPermissions(JNIEnv *env, jclass cls, jlong h, jbyteArray user, jbyteArray owner, jint perms) {
     (void)cls; const char *u = str_get(env, user), *o = str_get(env, owner);
-    jboolean r = nexpdf_encrypt_with_permissions(DOC(h), u, o, (uint32_t)perms) == 1;
+    jboolean r = !PENDING() && nexpdf_encrypt_with_permissions(DOC(h), u, o, (uint32_t)perms) == 1;
     str_release(env, user, u); str_release(env, owner, o); return r;
 }
 JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_removeWatermarks(JNIEnv *env, jclass cls, jlong h) {
     (void)env; (void)cls; return nexpdf_remove_watermarks(DOC(h));
 }
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_addHeaderFooter(JNIEnv *env, jclass cls, jlong h, jstring header, jstring footer, jdouble size) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAddHeaderFooter(JNIEnv *env, jclass cls, jlong h, jbyteArray header, jbyteArray footer, jdouble size) {
     (void)cls; const char *hd = str_get(env, header), *ft = str_get(env, footer);
-    jboolean r = nexpdf_add_header_footer(DOC(h), hd, ft, size) == 1;
+    jboolean r = !PENDING() && nexpdf_add_header_footer(DOC(h), hd, ft, size) == 1;
     str_release(env, header, hd); str_release(env, footer, ft); return r;
 }
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_addBates(JNIEnv *env, jclass cls, jlong h, jstring prefix, jlong start, jint digits) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAddBates(JNIEnv *env, jclass cls, jlong h, jbyteArray prefix, jlong start, jint digits) {
     (void)cls; const char *p = str_get(env, prefix);
-    jboolean r = nexpdf_add_bates(DOC(h), p, (uint64_t)start, (uint32_t)digits) == 1;
+    jboolean r = !PENDING() && nexpdf_add_bates(DOC(h), p, (uint64_t)start, (uint32_t)digits) == 1;
     str_release(env, prefix, p); return r;
 }
 
-JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_signPades(JNIEnv *env, jclass cls, jlong h, jstring signer, jstring reason, jstring location) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nSignPades(JNIEnv *env, jclass cls, jlong h, jbyteArray signer, jbyteArray reason, jbyteArray location) {
     (void)cls; const char *s = str_get(env, signer), *r = str_get(env, reason), *l = str_get(env, location);
-    NexPdfBytes out = nexpdf_sign_pades(CDOC(h), s, r, l);
+    NexPdfBytes out = PENDING() ? NO_BYTES : nexpdf_sign_pades(CDOC(h), s, r, l);
     str_release(env, signer, s); str_release(env, reason, r); str_release(env, location, l);
     return bytes_to_jbytearray(env, out);
 }
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_verifySignaturesJson(JNIEnv *env, jclass cls, jbyteArray pdf) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nVerifySignaturesJson(JNIEnv *env, jclass cls, jbyteArray pdf) {
     (void)cls;
-    if (!pdf) return take_jstring(env, NULL);
-    jsize n = (*env)->GetArrayLength(env, pdf);
-    jbyte *b = (*env)->GetByteArrayElements(env, pdf, NULL);
-    char *json = nexpdf_verify_signatures_json((const uint8_t *)b, (size_t)n);
-    (*env)->ReleaseByteArrayElements(env, pdf, b, JNI_ABORT);
-    return take_jstring(env, json);
+    if (!pdf) return take_string(env, NULL);
+    JBytes jb_pdf = jbytes_get(env, pdf);
+    char *json = PENDING() ? NULL : nexpdf_verify_signatures_json(JB(jb_pdf));
+    jbytes_release(env, jb_pdf);
+    return take_string(env, json);
 }
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_verifySignaturesWithRootsJson(JNIEnv *env, jclass cls, jbyteArray pdf, jstring roots) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nVerifySignaturesWithRootsJson(JNIEnv *env, jclass cls, jbyteArray pdf, jbyteArray roots) {
     (void)cls;
-    if (!pdf) return take_jstring(env, NULL);
+    if (!pdf) return take_string(env, NULL);
     const char *r = str_get(env, roots);
-    jsize n = (*env)->GetArrayLength(env, pdf);
-    jbyte *b = (*env)->GetByteArrayElements(env, pdf, NULL);
-    char *json = nexpdf_verify_signatures_with_roots_json((const uint8_t *)b, (size_t)n, r);
-    (*env)->ReleaseByteArrayElements(env, pdf, b, JNI_ABORT);
+    JBytes jb_pdf = jbytes_get(env, pdf);
+    char *json = PENDING() ? NULL : nexpdf_verify_signatures_with_roots_json(JB(jb_pdf), r);
+    jbytes_release(env, jb_pdf);
     str_release(env, roots, r);
-    return take_jstring(env, json);
+    return take_string(env, json);
 }
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_pkcs12InfoJson(JNIEnv *env, jclass cls, jbyteArray p12, jstring password) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nPkcs12InfoJson(JNIEnv *env, jclass cls, jbyteArray p12, jbyteArray password) {
     (void)cls;
-    if (!p12) return take_jstring(env, NULL);
+    if (!p12) return take_string(env, NULL);
     const char *pw = str_get(env, password);
-    jsize n = (*env)->GetArrayLength(env, p12);
-    jbyte *b = (*env)->GetByteArrayElements(env, p12, NULL);
-    char *json = nexpdf_pkcs12_info_json((const uint8_t *)b, (size_t)n, pw ? pw : "");
-    (*env)->ReleaseByteArrayElements(env, p12, b, JNI_ABORT);
+    JBytes jb_p12 = jbytes_get(env, p12);
+    char *json = PENDING() ? NULL : nexpdf_pkcs12_info_json(JB(jb_p12), pw ? pw : "");
+    jbytes_release(env, jb_p12);
     str_release(env, password, pw);
-    return take_jstring(env, json);
+    return take_string(env, json);
 }
-JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_signPkcs12(JNIEnv *env, jclass cls, jlong h, jbyteArray p12, jstring password, jstring options) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nSignPkcs12(JNIEnv *env, jclass cls, jlong h, jbyteArray p12, jbyteArray password, jbyteArray options) {
     (void)cls;
     const char *pw = str_get(env, password), *o = str_get(env, options);
-    jsize n = p12 ? (*env)->GetArrayLength(env, p12) : 0;
-    jbyte *b = p12 ? (*env)->GetByteArrayElements(env, p12, NULL) : NULL;
-    NexPdfBytes out = nexpdf_sign_pkcs12(CDOC(h), (const uint8_t *)b, (size_t)n, pw ? pw : "", o);
-    if (b) (*env)->ReleaseByteArrayElements(env, p12, b, JNI_ABORT);
+    JBytes jb_p12 = jbytes_get(env, p12);
+    NexPdfBytes out = PENDING() ? NO_BYTES : nexpdf_sign_pkcs12(CDOC(h), JB(jb_p12), pw ? pw : "", o);
+    jbytes_release(env, jb_p12);
     str_release(env, password, pw); str_release(env, options, o);
     return bytes_to_jbytearray(env, out);
 }
 JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_addLtv(JNIEnv *env, jclass cls, jbyteArray pdf) {
     (void)cls;
     if (!pdf) return NULL;
-    jsize n = (*env)->GetArrayLength(env, pdf);
-    jbyte *b = (*env)->GetByteArrayElements(env, pdf, NULL);
-    NexPdfBytes out = nexpdf_add_ltv((const uint8_t *)b, (size_t)n);
-    (*env)->ReleaseByteArrayElements(env, pdf, b, JNI_ABORT);
+    JBytes jb_pdf = jbytes_get(env, pdf);
+    NexPdfBytes out = PENDING() ? NO_BYTES : nexpdf_add_ltv(JB(jb_pdf));
+    jbytes_release(env, jb_pdf);
     return bytes_to_jbytearray(env, out);
 }
 
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_compareJson(JNIEnv *env, jclass cls, jlong a, jlong b, jdouble dpi) {
-    (void)cls; return take_jstring(env, nexpdf_compare_json(CDOC(a), CDOC(b), dpi));
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nCompareJson(JNIEnv *env, jclass cls, jlong a, jlong b, jdouble dpi) {
+    (void)cls; return take_string(env, nexpdf_compare_json(CDOC(a), CDOC(b), dpi));
 }
 JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_compareOverlayPng(JNIEnv *env, jclass cls, jlong a, jlong b, jint page, jdouble dpi) {
     (void)cls; return bytes_to_jbytearray(env, nexpdf_compare_overlay_png(CDOC(a), CDOC(b), (size_t)page, dpi));
 }
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_optimize(JNIEnv *env, jclass cls, jlong h) {
-    (void)cls; return take_jstring(env, nexpdf_optimize(DOC(h)));
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nOptimize(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_optimize(DOC(h)));
 }
 
 /* ---- Password-protected documents ------------------------------------------------------ */
-JNIEXPORT jlong JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_openBytesWithPassword(JNIEnv *env, jclass cls, jbyteArray pdf, jstring password) {
+JNIEXPORT jlong JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nOpenBytesWithPassword(JNIEnv *env, jclass cls, jbyteArray pdf, jbyteArray password) {
     (void)cls;
     if (!pdf) return 0;
-    jsize n = (*env)->GetArrayLength(env, pdf);
-    jbyte *b = (*env)->GetByteArrayElements(env, pdf, NULL);
+    JBytes jb_pdf = jbytes_get(env, pdf);
     const char *pw = str_get(env, password);
-    NexPdfDocument *d = nexpdf_open_bytes_with_password((const uint8_t *)b, (size_t)n, pw);
+    NexPdfDocument *d = PENDING() ? NULL : nexpdf_open_bytes_with_password(JB(jb_pdf), pw);
     str_release(env, password, pw);
-    (*env)->ReleaseByteArrayElements(env, pdf, b, JNI_ABORT);
+    jbytes_release(env, jb_pdf);
     return (jlong)(uintptr_t)d;
 }
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_securityJson(JNIEnv *env, jclass cls, jlong h) {
-    (void)cls; return take_jstring(env, nexpdf_security_json(CDOC(h)));
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nSecurityJson(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_security_json(CDOC(h)));
 }
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_removePassword(JNIEnv *env, jclass cls, jlong h, jstring password) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nRemovePassword(JNIEnv *env, jclass cls, jlong h, jbyteArray password) {
     (void)cls; const char *pw = str_get(env, password);
-    jboolean r = nexpdf_remove_password(DOC(h), pw) == 1;
+    jboolean r = !PENDING() && nexpdf_remove_password(DOC(h), pw) == 1;
     str_release(env, password, pw); return r;
 }
 
 /* ---- Content editing (page text and images) -------------------------------------------- */
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_ocrJson(JNIEnv *env, jclass cls, jlong h, jstring json) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nOcrJson(JNIEnv *env, jclass cls, jlong h, jbyteArray json) {
     (void)cls; const char *j = str_get(env, json);
-    jstring r = take_jstring(env, nexpdf_ocr(DOC(h), j));
+    jbyteArray r = take_string(env, PENDING() ? NULL : nexpdf_ocr(DOC(h), j));
     str_release(env, json, j); return r;
 }
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_pageContentJson(JNIEnv *env, jclass cls, jlong h, jint page) {
-    (void)cls; return take_jstring(env, nexpdf_page_content_json(CDOC(h), (size_t)page));
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nPageContentJson(JNIEnv *env, jclass cls, jlong h, jint page) {
+    (void)cls; return take_string(env, nexpdf_page_content_json(CDOC(h), (size_t)page));
 }
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_editText(JNIEnv *env, jclass cls, jlong h, jint page, jstring id, jstring json) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nEditText(JNIEnv *env, jclass cls, jlong h, jint page, jbyteArray id, jbyteArray json) {
     (void)cls; const char *i = str_get(env, id), *j = str_get(env, json);
-    jboolean r = nexpdf_edit_text(DOC(h), (size_t)page, i, j) == 1;
+    jboolean r = !PENDING() && nexpdf_edit_text(DOC(h), (size_t)page, i, j) == 1;
     str_release(env, id, i); str_release(env, json, j); return r;
 }
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_addPageText(JNIEnv *env, jclass cls, jlong h, jint page, jstring json) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAddPageText(JNIEnv *env, jclass cls, jlong h, jint page, jbyteArray json) {
     (void)cls; const char *j = str_get(env, json);
-    jboolean r = nexpdf_add_page_text(DOC(h), (size_t)page, j) == 1;
+    jboolean r = !PENDING() && nexpdf_add_page_text(DOC(h), (size_t)page, j) == 1;
     str_release(env, json, j); return r;
 }
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_deleteContent(JNIEnv *env, jclass cls, jlong h, jint page, jstring id) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nDeleteContent(JNIEnv *env, jclass cls, jlong h, jint page, jbyteArray id) {
     (void)cls; const char *i = str_get(env, id);
-    jboolean r = nexpdf_delete_content(DOC(h), (size_t)page, i) == 1;
+    jboolean r = !PENDING() && nexpdf_delete_content(DOC(h), (size_t)page, i) == 1;
     str_release(env, id, i); return r;
 }
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_transformImage(JNIEnv *env, jclass cls, jlong h, jint page, jstring id, jdouble llx, jdouble lly, jdouble urx, jdouble ury) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nTransformImage(JNIEnv *env, jclass cls, jlong h, jint page, jbyteArray id, jdouble llx, jdouble lly, jdouble urx, jdouble ury) {
     (void)cls; const char *i = str_get(env, id);
-    jboolean r = nexpdf_transform_image(DOC(h), (size_t)page, i, llx, lly, urx, ury) == 1;
+    jboolean r = !PENDING() && nexpdf_transform_image(DOC(h), (size_t)page, i, llx, lly, urx, ury) == 1;
     str_release(env, id, i); return r;
 }
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_replaceImage(JNIEnv *env, jclass cls, jlong h, jint page, jstring id, jbyteArray rgb, jint w, jint hgt) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nReplaceImage(JNIEnv *env, jclass cls, jlong h, jint page, jbyteArray id, jbyteArray rgb, jint w, jint hgt) {
     (void)cls;
     if (!rgb) return JNI_FALSE;
     const char *i = str_get(env, id);
-    jsize n = (*env)->GetArrayLength(env, rgb);
-    jbyte *b = (*env)->GetByteArrayElements(env, rgb, NULL);
-    jboolean r = nexpdf_replace_image(DOC(h), (size_t)page, i, (const uint8_t *)b, (size_t)n, (uint32_t)w, (uint32_t)hgt) == 1;
-    (*env)->ReleaseByteArrayElements(env, rgb, b, JNI_ABORT);
+    JBytes jb_rgb = jbytes_get(env, rgb);
+    jboolean r = !PENDING() && nexpdf_replace_image(DOC(h), (size_t)page, i, JB(jb_rgb), (uint32_t)w, (uint32_t)hgt) == 1;
+    jbytes_release(env, jb_rgb);
     str_release(env, id, i); return r;
 }
 
 /* ---- Handwritten signature ------------------------------------------------------------ */
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_addInkSignature(JNIEnv *env, jclass cls, jlong h, jint page, jstring color, jdouble width, jstring strokes) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAddInkSignature(JNIEnv *env, jclass cls, jlong h, jint page, jbyteArray color, jdouble width, jbyteArray strokes) {
     (void)cls; const char *c = str_get(env, color), *s = str_get(env, strokes);
-    jboolean r = nexpdf_add_ink_signature(DOC(h), (size_t)page, c, width, s) == 1;
+    jboolean r = !PENDING() && nexpdf_add_ink_signature(DOC(h), (size_t)page, c, width, s) == 1;
     str_release(env, color, c); str_release(env, strokes, s); return r;
 }
 
 /* ---- Attachments ---------------------------------------------------------------------- */
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_attachmentsJson(JNIEnv *env, jclass cls, jlong h) {
-    (void)cls; return take_jstring(env, nexpdf_attachments_json(CDOC(h)));
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAttachmentsJson(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_attachments_json(CDOC(h)));
 }
-JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_attachmentData(JNIEnv *env, jclass cls, jlong h, jstring name) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAttachmentData(JNIEnv *env, jclass cls, jlong h, jbyteArray name) {
     (void)cls; const char *n = str_get(env, name);
-    NexPdfBytes b = nexpdf_attachment_data(CDOC(h), n);
+    NexPdfBytes b = PENDING() ? NO_BYTES : nexpdf_attachment_data(CDOC(h), n);
     str_release(env, name, n); return bytes_to_jbytearray(env, b);
 }
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_addAttachment(JNIEnv *env, jclass cls, jlong h, jstring name, jbyteArray data, jstring mime, jstring desc) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAddAttachment(JNIEnv *env, jclass cls, jlong h, jbyteArray name, jbyteArray data, jbyteArray mime, jbyteArray desc) {
     (void)cls;
     if (!data) return JNI_FALSE;
     const char *n = str_get(env, name), *m = str_get(env, mime), *d = str_get(env, desc);
-    jsize len = (*env)->GetArrayLength(env, data);
-    jbyte *b = (*env)->GetByteArrayElements(env, data, NULL);
-    jboolean r = nexpdf_add_attachment(DOC(h), n, (const uint8_t *)b, (size_t)len, m, d) == 1;
-    (*env)->ReleaseByteArrayElements(env, data, b, JNI_ABORT);
+    JBytes jb_data = jbytes_get(env, data);
+    jboolean r = !PENDING() && nexpdf_add_attachment(DOC(h), n, JB(jb_data), m, d) == 1;
+    jbytes_release(env, jb_data);
     str_release(env, name, n); str_release(env, mime, m); str_release(env, desc, d);
     return r;
 }
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_removeAttachment(JNIEnv *env, jclass cls, jlong h, jstring name) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nRemoveAttachment(JNIEnv *env, jclass cls, jlong h, jbyteArray name) {
     (void)cls; const char *n = str_get(env, name);
-    jboolean r = nexpdf_remove_attachment(DOC(h), n) == 1;
+    jboolean r = !PENDING() && nexpdf_remove_attachment(DOC(h), n) == 1;
     str_release(env, name, n); return r;
 }
-JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_addFileAttachmentAnnot(JNIEnv *env, jclass cls, jlong h, jint page, jdouble x, jdouble y, jstring name, jbyteArray data, jstring mime, jstring desc) {
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAddFileAttachmentAnnot(JNIEnv *env, jclass cls, jlong h, jint page, jdouble x, jdouble y, jbyteArray name, jbyteArray data, jbyteArray mime, jbyteArray desc) {
     (void)cls;
     if (!data) return JNI_FALSE;
     const char *n = str_get(env, name), *m = str_get(env, mime), *d = str_get(env, desc);
-    jsize len = (*env)->GetArrayLength(env, data);
-    jbyte *b = (*env)->GetByteArrayElements(env, data, NULL);
-    jboolean r = nexpdf_add_file_attachment_annot(DOC(h), (size_t)page, x, y, n, (const uint8_t *)b, (size_t)len, m, d) == 1;
-    (*env)->ReleaseByteArrayElements(env, data, b, JNI_ABORT);
+    JBytes jb_data = jbytes_get(env, data);
+    jboolean r = !PENDING() && nexpdf_add_file_attachment_annot(DOC(h), (size_t)page, x, y, n, JB(jb_data), m, d) == 1;
+    jbytes_release(env, jb_data);
     str_release(env, name, n); str_release(env, mime, m); str_release(env, desc, d);
     return r;
 }
 
 /* ---- Viewer extras: reflow, background, image stamps, measurements ---------------------- */
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_reflowHtml(JNIEnv *env, jclass cls, jlong h, jstring json) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nReflowHtml(JNIEnv *env, jclass cls, jlong h, jbyteArray json) {
     (void)cls; const char *j = str_get(env, json);
-    jstring r = take_jstring(env, nexpdf_to_reflow_html(CDOC(h), j));
+    jbyteArray r = take_string(env, PENDING() ? NULL : nexpdf_to_reflow_html(CDOC(h), j));
     str_release(env, json, j); return r;
 }
-JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_setPageBackground(JNIEnv *env, jclass cls, jlong h, jstring json, jbyteArray rgb, jint w, jint hgt) {
+JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nSetPageBackground(JNIEnv *env, jclass cls, jlong h, jbyteArray json, jbyteArray rgb, jint w, jint hgt) {
     (void)cls; const char *j = str_get(env, json);
     jint r;
     if (rgb) {
-        jsize n = (*env)->GetArrayLength(env, rgb);
-        jbyte *b = (*env)->GetByteArrayElements(env, rgb, NULL);
-        r = nexpdf_set_page_background(DOC(h), j, (const uint8_t *)b, (size_t)n, (uint32_t)w, (uint32_t)hgt);
-        (*env)->ReleaseByteArrayElements(env, rgb, b, JNI_ABORT);
+        JBytes jb_rgb = jbytes_get(env, rgb);
+        r = PENDING() ? -1 : nexpdf_set_page_background(DOC(h), j, JB(jb_rgb), (uint32_t)w, (uint32_t)hgt);
+        jbytes_release(env, jb_rgb);
     } else {
-        r = nexpdf_set_page_background(DOC(h), j, NULL, 0, 0, 0);
+        r = PENDING() ? -1 : nexpdf_set_page_background(DOC(h), j, NULL, 0, 0, 0);
     }
     str_release(env, json, j); return r;
 }
-JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_removePageBackground(JNIEnv *env, jclass cls, jlong h, jstring pages) {
+JNIEXPORT jint JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nRemovePageBackground(JNIEnv *env, jclass cls, jlong h, jbyteArray pages) {
     (void)cls; const char *p = str_get(env, pages);
-    jint r = nexpdf_remove_page_background(DOC(h), p);
+    jint r = PENDING() ? -1 : nexpdf_remove_page_background(DOC(h), p);
     str_release(env, pages, p); return r;
 }
 JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_addImageStamp(JNIEnv *env, jclass cls, jlong h, jint page, jdouble llx, jdouble lly, jdouble urx, jdouble ury, jbyteArray rgba, jint w, jint hgt, jdouble opacity) {
     (void)cls;
     if (!rgba) return JNI_FALSE;
-    jsize n = (*env)->GetArrayLength(env, rgba);
-    jbyte *b = (*env)->GetByteArrayElements(env, rgba, NULL);
-    jboolean r = nexpdf_add_image_stamp(DOC(h), (size_t)page, llx, lly, urx, ury, (const uint8_t *)b, (size_t)n, (uint32_t)w, (uint32_t)hgt, opacity) == 1;
-    (*env)->ReleaseByteArrayElements(env, rgba, b, JNI_ABORT);
+    JBytes jb_rgba = jbytes_get(env, rgba);
+    jboolean r = !PENDING() && nexpdf_add_image_stamp(DOC(h), (size_t)page, llx, lly, urx, ury, JB(jb_rgba), (uint32_t)w, (uint32_t)hgt, opacity) == 1;
+    jbytes_release(env, jb_rgba);
     return r;
 }
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_addMeasurement(JNIEnv *env, jclass cls, jlong h, jint page, jstring json) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAddMeasurement(JNIEnv *env, jclass cls, jlong h, jint page, jbyteArray json) {
     (void)cls; const char *j = str_get(env, json);
-    jstring r = take_jstring(env, nexpdf_add_measurement(DOC(h), (size_t)page, j));
+    jbyteArray r = take_string(env, PENDING() ? NULL : nexpdf_add_measurement(DOC(h), (size_t)page, j));
     str_release(env, json, j); return r;
 }
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_measurementsJson(JNIEnv *env, jclass cls, jlong h) {
-    (void)cls; return take_jstring(env, nexpdf_measurements_json(CDOC(h)));
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nMeasurementsJson(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_measurements_json(CDOC(h)));
 }
 
 /* ---- One JSON entry point (React Native and other string-only bridges) ------------------- */
-JNIEXPORT jstring JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_invoke(JNIEnv *env, jclass cls, jstring request) {
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nInvoke(JNIEnv *env, jclass cls, jbyteArray request) {
     (void)cls; const char *r = str_get(env, request);
-    jstring out = take_jstring(env, nexpdf_invoke(r));
+    jbyteArray out = take_string(env, PENDING() ? NULL : nexpdf_invoke(r));
     str_release(env, request, r); return out;
 }
+
+/* ---- Opening, saving and fonts --------------------------------------------------------- */
+
+JNIEXPORT void JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_clearError(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls; nexpdf_clear_error();
+}
+JNIEXPORT jlong JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_openEbook(JNIEnv *env, jclass cls, jbyteArray data) {
+    (void)cls; if (!data) return 0;
+    JBytes b = jbytes_get(env, data);
+    NexPdfDocument *doc = PENDING() ? NULL : nexpdf_open_ebook(JB(b));
+    jbytes_release(env, b); return (jlong)(uintptr_t)doc;
+}
+JNIEXPORT jlong JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_openImage(JNIEnv *env, jclass cls, jbyteArray data) {
+    (void)cls; if (!data) return 0;
+    JBytes b = jbytes_get(env, data);
+    NexPdfDocument *doc = PENDING() ? NULL : nexpdf_open_image(JB(b));
+    jbytes_release(env, b); return (jlong)(uintptr_t)doc;
+}
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_saveLinearized(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return bytes_to_jbytearray(env, nexpdf_save_linearized(CDOC(h)));
+}
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_registerStandardFont(JNIEnv *env, jclass cls, jbyteArray data) {
+    (void)cls; if (!data) return JNI_FALSE;
+    JBytes b = jbytes_get(env, data);
+    jboolean ok = !PENDING() && nexpdf_register_standard_font(JB(b)) == 1;
+    jbytes_release(env, b); return ok;
+}
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_hasBundledFonts(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls; return nexpdf_has_bundled_fonts() == 1;
+}
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nSubsetFonts(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_subset_fonts(DOC(h)));
+}
+
+/* ---- More export formats ----------------------------------------------------------------- */
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nToHtml(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_to_html(CDOC(h)));
+}
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nToXml(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_to_xml(CDOC(h)));
+}
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nToCsv(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_to_csv(CDOC(h)));
+}
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nToRtf(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_to_rtf(CDOC(h)));
+}
+
+/* ---- Standards, rendering, page labels, assistant ---------------------------------------- */
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_convertPdfX(JNIEnv *env, jclass cls, jlong h) {
+    (void)env; (void)cls; return nexpdf_convert_pdfx(DOC(h)) == 1;
+}
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_setOverprint(JNIEnv *env, jclass cls, jlong h, jint mode) {
+    (void)env; (void)cls; return nexpdf_set_overprint(DOC(h), (int32_t)mode) == 1;
+}
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nPageLabelsJson(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_page_labels_json(CDOC(h)));
+}
+JNIEXPORT jboolean JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nSetPageLabelsJson(JNIEnv *env, jclass cls, jlong h, jbyteArray json) {
+    (void)cls; const char *j = str_get(env, json);
+    jboolean ok = !PENDING() && nexpdf_set_page_labels_json(DOC(h), j) == 1;
+    str_release(env, json, j); return ok;
+}
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nAskDocument(JNIEnv *env, jclass cls, jlong h, jbyteArray question, jint k, jint maxChars) {
+    (void)cls; const char *q = str_get(env, question);
+    jbyteArray r = take_string(env, PENDING() ? NULL : nexpdf_ask_document(CDOC(h), q, (uint32_t)k, (uint32_t)maxChars));
+    str_release(env, question, q); return r;
+}
+
+/* ---- External signing (HSM, smart card, cloud KMS) --------------------------------------- */
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nPrepareExternalSignature(JNIEnv *env, jclass cls, jlong h, jbyteArray cert, jbyteArray options) {
+    (void)cls; const char *o = str_get(env, options);
+    JBytes c = jbytes_get(env, cert);
+    NexPdfBytes out = PENDING() ? NO_BYTES : nexpdf_prepare_external_signature(CDOC(h), JB(c), o);
+    jbytes_release(env, c); str_release(env, options, o);
+    return bytes_to_jbytearray(env, out);
+}
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_externalSignatureData(JNIEnv *env, jclass cls, jbyteArray prepared, jbyteArray cert) {
+    (void)cls;
+    JBytes p = jbytes_get(env, prepared), c = jbytes_get(env, cert);
+    NexPdfBytes out = PENDING() ? NO_BYTES : nexpdf_external_signature_data(JB(p), JB(c));
+    jbytes_release(env, p); jbytes_release(env, c);
+    return bytes_to_jbytearray(env, out);
+}
+JNIEXPORT jbyteArray JNICALL Java_com_nexdevit_nexpdf_NexPdfJni_nCompleteExternalSignature(JNIEnv *env, jclass cls, jbyteArray prepared, jbyteArray cert, jbyteArray signature, jint algorithm, jbyteArray options) {
+    (void)cls; const char *o = str_get(env, options);
+    JBytes p = jbytes_get(env, prepared), c = jbytes_get(env, cert), s = jbytes_get(env, signature);
+    NexPdfBytes out = PENDING() ? NO_BYTES : nexpdf_complete_external_signature(JB(p), JB(c), JB(s), (int32_t)algorithm, o);
+    jbytes_release(env, p); jbytes_release(env, c); jbytes_release(env, s); str_release(env, options, o);
+    return bytes_to_jbytearray(env, out);
+}
+
+/* ---- Templates ----------------------------------------------------------------------------- */
+#define J(name) Java_com_nexdevit_nexpdf_NexPdfJni_##name
+
+JNIEXPORT jlong JNICALL J(nTemplateDocxToPdf)(JNIEnv *env, jclass cls, jbyteArray tpl, jbyteArray data, jbyteArray options) {
+    (void)cls; if (!tpl) return 0;
+    const char *d = str_get(env, data), *o = str_get(env, options);
+    JBytes t = jbytes_get(env, tpl);
+    NexPdfDocument *doc = PENDING() ? NULL : nexpdf_template_docx_to_pdf(JB(t), d, o);
+    jbytes_release(env, t); str_release(env, data, d); str_release(env, options, o);
+    return (jlong)(uintptr_t)doc;
+}
+JNIEXPORT jbyteArray JNICALL J(nTemplateDocxFill)(JNIEnv *env, jclass cls, jbyteArray tpl, jbyteArray data) {
+    (void)cls; const char *d = str_get(env, data);
+    JBytes t = jbytes_get(env, tpl);
+    NexPdfBytes out = PENDING() ? NO_BYTES : nexpdf_template_docx_fill(JB(t), d);
+    jbytes_release(env, t); str_release(env, data, d);
+    return bytes_to_jbytearray(env, out);
+}
+JNIEXPORT jlong JNICALL J(nTemplateHtmlToPdf)(JNIEnv *env, jclass cls, jbyteArray html, jbyteArray data, jbyteArray options) {
+    (void)cls; const char *h = str_get(env, html), *d = str_get(env, data), *o = str_get(env, options);
+    NexPdfDocument *doc = PENDING() ? NULL : nexpdf_template_html_to_pdf(h, d, o);
+    str_release(env, html, h); str_release(env, data, d); str_release(env, options, o);
+    return (jlong)(uintptr_t)doc;
+}
+JNIEXPORT jint JNICALL J(nTemplateFillPdf)(JNIEnv *env, jclass cls, jlong h, jbyteArray data, jbyteArray options) {
+    (void)cls; const char *d = str_get(env, data), *o = str_get(env, options);
+    jint r = PENDING() ? -1 : nexpdf_template_fill_pdf(DOC(h), d, o);
+    str_release(env, data, d); str_release(env, options, o); return r;
+}
+
+/* ---- Document time-stamps (PAdES B-LTA) and comment threads ------------------------------ */
+JNIEXPORT jbyteArray JNICALL J(nAddDocumentTimestamp)(JNIEnv *env, jclass cls, jlong h, jbyteArray options) {
+    (void)cls; const char *o = str_get(env, options);
+    NexPdfBytes out = PENDING() ? NO_BYTES : nexpdf_add_document_timestamp(CDOC(h), o);
+    str_release(env, options, o); return bytes_to_jbytearray(env, out);
+}
+JNIEXPORT jbyteArray JNICALL J(nAddDocumentTimestampBytes)(JNIEnv *env, jclass cls, jbyteArray pdf, jbyteArray options) {
+    (void)cls; const char *o = str_get(env, options);
+    JBytes p = jbytes_get(env, pdf);
+    NexPdfBytes out = PENDING() ? NO_BYTES : nexpdf_add_document_timestamp_bytes(JB(p), o);
+    jbytes_release(env, p); str_release(env, options, o);
+    return bytes_to_jbytearray(env, out);
+}
+JNIEXPORT jbyteArray JNICALL J(nPrepareDocumentTimestamp)(JNIEnv *env, jclass cls, jlong h, jbyteArray options) {
+    (void)cls; const char *o = str_get(env, options);
+    NexPdfBytes out = PENDING() ? NO_BYTES : nexpdf_prepare_document_timestamp(CDOC(h), o);
+    str_release(env, options, o); return bytes_to_jbytearray(env, out);
+}
+JNIEXPORT jbyteArray JNICALL J(nDocumentTimestampRequest)(JNIEnv *env, jclass cls, jbyteArray prepared, jbyteArray hash) {
+    (void)cls; const char *a = str_get(env, hash);
+    JBytes p = jbytes_get(env, prepared);
+    NexPdfBytes out = PENDING() ? NO_BYTES : nexpdf_document_timestamp_request(JB(p), a);
+    jbytes_release(env, p); str_release(env, hash, a);
+    return bytes_to_jbytearray(env, out);
+}
+JNIEXPORT jbyteArray JNICALL J(completeDocumentTimestamp)(JNIEnv *env, jclass cls, jbyteArray prepared, jbyteArray token) {
+    (void)cls;
+    JBytes p = jbytes_get(env, prepared), t = jbytes_get(env, token);
+    NexPdfBytes out = PENDING() ? NO_BYTES : nexpdf_complete_document_timestamp(JB(p), JB(t));
+    jbytes_release(env, p); jbytes_release(env, t);
+    return bytes_to_jbytearray(env, out);
+}
+JNIEXPORT jint JNICALL J(nReplyToAnnotation)(JNIEnv *env, jclass cls, jlong h, jint page, jint num, jint gen, jbyteArray author, jbyteArray text) {
+    (void)cls; const char *a = str_get(env, author), *t = str_get(env, text);
+    jint r = PENDING() ? -1 : nexpdf_reply_to_annotation(DOC(h), (size_t)page, (uint32_t)num, (uint16_t)gen, a, t);
+    str_release(env, author, a); str_release(env, text, t); return r;
+}
+JNIEXPORT jbyteArray JNICALL J(nAnnotationRepliesJson)(JNIEnv *env, jclass cls, jlong h, jint page, jint num, jint gen) {
+    (void)cls; return take_string(env, nexpdf_annotation_replies_json(CDOC(h), (size_t)page, (uint32_t)num, (uint16_t)gen));
+}
+JNIEXPORT jint JNICALL J(nSetAnnotationState)(JNIEnv *env, jclass cls, jlong h, jint page, jint num, jint gen, jbyteArray author, jbyteArray state) {
+    (void)cls; const char *a = str_get(env, author), *s = str_get(env, state);
+    jint r = PENDING() ? -1 : nexpdf_set_annotation_state(DOC(h), (size_t)page, (uint32_t)num, (uint16_t)gen, a, s);
+    str_release(env, author, a); str_release(env, state, s); return r;
+}
+
+/* ---- Structured data extraction ---------------------------------------------------------- */
+JNIEXPORT jbyteArray JNICALL J(nExtractTablesJson)(JNIEnv *env, jclass cls, jlong h, jint page, jbyteArray options) {
+    (void)cls; const char *o = str_get(env, options);
+    jbyteArray r = take_string(env, PENDING() ? NULL : nexpdf_extract_tables_json(CDOC(h), (int32_t)page, o));
+    str_release(env, options, o); return r;
+}
+JNIEXPORT jbyteArray JNICALL J(nExtractKeyValuesJson)(JNIEnv *env, jclass cls, jlong h, jbyteArray options) {
+    (void)cls; const char *o = str_get(env, options);
+    jbyteArray r = take_string(env, PENDING() ? NULL : nexpdf_extract_key_values_json(CDOC(h), o));
+    str_release(env, options, o); return r;
+}
+JNIEXPORT jbyteArray JNICALL J(nExtractionPromptJson)(JNIEnv *env, jclass cls, jlong h, jbyteArray schema, jbyteArray options) {
+    (void)cls; const char *s = str_get(env, schema), *o = str_get(env, options);
+    jbyteArray r = take_string(env, PENDING() ? NULL : nexpdf_extraction_prompt_json(CDOC(h), s, o));
+    str_release(env, schema, s); str_release(env, options, o); return r;
+}
+JNIEXPORT jbyteArray JNICALL J(nExtractionValidateJson)(JNIEnv *env, jclass cls, jlong h, jbyteArray schema, jbyteArray answer) {
+    (void)cls; const char *s = str_get(env, schema), *a = str_get(env, answer);
+    jbyteArray r = take_string(env, PENDING() ? NULL : nexpdf_extraction_validate_json(CDOC(h), s, a));
+    str_release(env, schema, s); str_release(env, answer, a); return r;
+}
+JNIEXPORT jbyteArray JNICALL J(nClassifyDocumentJson)(JNIEnv *env, jclass cls, jlong h, jbyteArray labels) {
+    (void)cls; const char *l = str_get(env, labels);
+    jbyteArray r = take_string(env, PENDING() ? NULL : nexpdf_classify_document_json(CDOC(h), l));
+    str_release(env, labels, l); return r;
+}
+
+/* ---- XFA forms ----------------------------------------------------------------------------- */
+JNIEXPORT jbyteArray JNICALL J(nXfaInfoJson)(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_xfa_info_json(CDOC(h)));
+}
+JNIEXPORT jbyteArray JNICALL J(nXfaExportData)(JNIEnv *env, jclass cls, jlong h, jbyteArray format) {
+    (void)cls; const char *f = str_get(env, format);
+    jbyteArray r = take_string(env, PENDING() ? NULL : nexpdf_xfa_export_data(CDOC(h), f));
+    str_release(env, format, f); return r;
+}
+JNIEXPORT jint JNICALL J(nXfaImportData)(JNIEnv *env, jclass cls, jlong h, jbyteArray data, jbyteArray format) {
+    (void)cls; const char *d = str_get(env, data), *f = str_get(env, format);
+    jint r = PENDING() ? -1 : nexpdf_xfa_import_data(DOC(h), d, f);
+    str_release(env, data, d); str_release(env, format, f); return r;
+}
+JNIEXPORT jint JNICALL J(xfaToAcroform)(JNIEnv *env, jclass cls, jlong h) {
+    (void)env; (void)cls; return nexpdf_xfa_to_acroform(DOC(h));
+}
+JNIEXPORT jint JNICALL J(xfaFlatten)(JNIEnv *env, jclass cls, jlong h) {
+    (void)env; (void)cls; return nexpdf_xfa_flatten(DOC(h));
+}
+JNIEXPORT jint JNICALL J(xfaRemove)(JNIEnv *env, jclass cls, jlong h) {
+    (void)env; (void)cls; return nexpdf_xfa_remove(DOC(h));
+}
+
+/* ---- Word-level comparison ----------------------------------------------------------------- */
+JNIEXPORT jbyteArray JNICALL J(nCompareTextJson)(JNIEnv *env, jclass cls, jlong a, jlong b, jbyteArray options) {
+    (void)cls; const char *o = str_get(env, options);
+    jbyteArray r = take_string(env, PENDING() ? NULL : nexpdf_compare_text_json(CDOC(a), CDOC(b), o));
+    str_release(env, options, o); return r;
+}
+JNIEXPORT jbyteArray JNICALL J(nCompareAnnotate)(JNIEnv *env, jclass cls, jlong a, jlong b, jbyteArray options) {
+    (void)cls; const char *o = str_get(env, options);
+    NexPdfBytes out = PENDING() ? NO_BYTES : nexpdf_compare_annotate(CDOC(a), CDOC(b), o);
+    str_release(env, options, o); return bytes_to_jbytearray(env, out);
+}
+
+/* ---- Barcodes ------------------------------------------------------------------------------ */
+JNIEXPORT jbyteArray JNICALL J(nReadBarcodesJson)(JNIEnv *env, jclass cls, jlong h, jint page, jbyteArray options) {
+    (void)cls; const char *o = str_get(env, options);
+    jbyteArray r = take_string(env, PENDING() ? NULL : nexpdf_read_barcodes_json(CDOC(h), (int32_t)page, o));
+    str_release(env, options, o); return r;
+}
+JNIEXPORT jbyteArray JNICALL J(nReadBarcodesImageJson)(JNIEnv *env, jclass cls, jbyteArray image, jbyteArray options) {
+    (void)cls; if (!image) return take_string(env, NULL);
+    const char *o = str_get(env, options);
+    JBytes b = jbytes_get(env, image);
+    jbyteArray r = take_string(env, PENDING() ? NULL : nexpdf_read_barcodes_image_json(JB(b), o));
+    jbytes_release(env, b); str_release(env, options, o); return r;
+}
+JNIEXPORT jboolean JNICALL J(nAddBarcode)(JNIEnv *env, jclass cls, jlong h, jint page, jdouble llx, jdouble lly, jdouble urx, jdouble ury, jbyteArray format, jbyteArray text) {
+    (void)cls; const char *f = str_get(env, format), *t = str_get(env, text);
+    jboolean r = !PENDING() && nexpdf_add_barcode(DOC(h), (size_t)page, llx, lly, urx, ury, f, t) == 1;
+    str_release(env, format, f); str_release(env, text, t); return r;
+}
+
+/* ---- OCR models ---------------------------------------------------------------------------- */
+JNIEXPORT jboolean JNICALL J(nOcrLoadModel)(JNIEnv *env, jclass cls, jbyteArray options, jbyteArray model, jbyteArray dictionary) {
+    (void)cls; if (!model) return JNI_FALSE;
+    const char *o = str_get(env, options), *d = str_get(env, dictionary);
+    JBytes m = jbytes_get(env, model);
+    jboolean r = !PENDING() && nexpdf_ocr_load_model(o, JB(m), d) == 1;
+    jbytes_release(env, m); str_release(env, options, o); str_release(env, dictionary, d); return r;
+}
+JNIEXPORT jbyteArray JNICALL J(nOcrModelsJson)(JNIEnv *env, jclass cls) {
+    (void)cls; return take_string(env, nexpdf_ocr_models_json());
+}
+JNIEXPORT jint JNICALL J(nOcrUnloadModels)(JNIEnv *env, jclass cls, jbyteArray languages) {
+    (void)cls; const char *l = str_get(env, languages);
+    jint r = PENDING() ? -1 : nexpdf_ocr_unload_models(l);
+    str_release(env, languages, l); return r;
+}
+
+/* ---- PDF/A and PDF/UA conformance ---------------------------------------------------------- */
+JNIEXPORT jbyteArray JNICALL J(nValidatePdfaJson)(JNIEnv *env, jclass cls, jlong h, jbyteArray level) {
+    (void)cls; const char *l = str_get(env, level);
+    jbyteArray r = take_string(env, PENDING() ? NULL : nexpdf_validate_pdfa_json(CDOC(h), l));
+    str_release(env, level, l); return r;
+}
+JNIEXPORT jbyteArray JNICALL J(nValidatePdfuaJson)(JNIEnv *env, jclass cls, jlong h) {
+    (void)cls; return take_string(env, nexpdf_validate_pdfua_json(CDOC(h)));
+}
+JNIEXPORT jboolean JNICALL J(nConvertPdfaLevel)(JNIEnv *env, jclass cls, jlong h, jbyteArray level) {
+    (void)cls; const char *l = str_get(env, level);
+    jboolean r = !PENDING() && nexpdf_convert_pdfa_level(DOC(h), l) == 1;
+    str_release(env, level, l); return r;
+}
+#undef J

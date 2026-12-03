@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
 # Builds the NexPDF Android library (AAR) without Gradle and publishes it to a Maven repository
 # on disk, so apps, the Flutter plugin and the React Native module can depend on
-#   com.nexdevit:nexpdf-android:<version>
+#   dev.nexpdf:nexpdf-android:<version>
 #
 #   sdks/android/build-aar.sh              # -> sdks/android/maven (repository in this SDK)
 #   sdks/android/build-aar.sh --m2         # also install into ~/.m2/repository (mavenLocal())
 #   ABIS="arm64-v8a" sdks/android/build-aar.sh   # fewer ABIs for a quick build
 #
 # Contents: the JNI bridge (com.nexdevit.nexpdf.NexPdfJni), NexPdfDocument, licensing, the ready-made reader
-# (com.nexdevit.nexpdf.ui.NexPdfReaderActivity) and the native engine for each ABI. No AndroidX needed.
+# (com.nexdevit.nexpdf.ui.NexPdfReaderActivity), the Kotlin API when kotlinc is installed, the R8 rules
+# (consumer-rules.pro) and the native engine for each ABI, 16 KB page aligned. No AndroidX needed.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 APP="$ROOT/sdks/android"
 SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 PLATFORM="$SDK/platforms/$(ls "$SDK/platforms" | sort -V | tail -1)/android.jar"
-NDK_BIN="$(ls -d "$SDK"/ndk/*/toolchains/llvm/prebuilt/*/bin | sort -V | tail -1)"
-GROUP="com.nexdevit"; ARTIFACT="nexpdf-android"
+GROUP="dev.nexpdf"; ARTIFACT="nexpdf-android"
 VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)}"
-VERSION="${VERSION:-1.0.1}"
+VERSION="${VERSION:-1.1.1}"
 ABIS="${ABIS:-arm64-v8a armeabi-v7a x86_64}"
 OUT="$ROOT/target/android-aar"
 STAGE="$OUT/stage"
@@ -26,29 +26,25 @@ REPO="${REPO:-$APP/maven}"
 
 rm -rf "$OUT" && mkdir -p "$STAGE/jni" "$OUT/classes"
 
-for abi in $ABIS; do
-  case "$abi" in
-    arm64-v8a)   triple=aarch64-linux-android;    cc=aarch64-linux-android24-clang ;;
-    armeabi-v7a) triple=armv7-linux-androideabi;  cc=armv7a-linux-androideabi24-clang ;;
-    x86_64)      triple=x86_64-linux-android;     cc=x86_64-linux-android24-clang ;;
-    *) echo "unknown ABI $abi" >&2; exit 1 ;;
-  esac
-  echo "› Rust core ($abi)"
-  linker_var="CARGO_TARGET_$(echo "$triple" | tr 'a-z-' 'A-Z_')_LINKER"
-  # The C compiler for crates with C code (ring), as cc-rs looks it up: CC_<triple>, AR_<triple>.
-  cc_var="CC_$(echo "$triple" | tr '-' '_')"; ar_var="AR_$(echo "$triple" | tr '-' '_')"
-  env "$linker_var=$NDK_BIN/$cc" "$cc_var=$NDK_BIN/$cc" "$ar_var=$NDK_BIN/llvm-ar" cargo build --release -p nexpdf-ffi --target "$triple" --manifest-path "$ROOT/Cargo.toml"
-  mkdir -p "$STAGE/jni/$abi"
-  cp "$ROOT/target/$triple/release/libnexpdf_ffi.so" "$STAGE/jni/$abi/"
-  "$NDK_BIN/llvm-strip" --strip-unneeded "$STAGE/jni/$abi/libnexpdf_ffi.so"
-  echo "› JNI bridge ($abi)"
-  "$NDK_BIN/$cc" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 \
-    -I"$ROOT/crates/nexpdf-ffi/include" "$APP/src/main/jni/nexpdf_jni.c" \
-    -L"$STAGE/jni/$abi" -lnexpdf_ffi -llog -o "$STAGE/jni/$abi/libnexpdf_jni.so"
-done
+# Native engine and JNI bridge for each ABI, linked for 16 KB pages (build-native.sh).
+ABIS="$ABIS" "$APP/build-native.sh" "$STAGE/jni"
 
 echo "› Java"
 javac --release 11 -nowarn -cp "$PLATFORM" -d "$OUT/classes" $(find "$APP/src/main/java" -name '*.java')
+
+# Kotlin API (NexPdfAndroidDocument and the generated extensions) when kotlinc is installed. The
+# Jetpack Compose viewer (NexPdfViewerCompose.kt) needs the Compose compiler plugin and AndroidX:
+# it is in the AAR that Gradle builds (./gradlew publish), not in this one.
+KOTLIN_DEP=""
+if command -v kotlinc >/dev/null 2>&1; then
+  echo "› Kotlin"
+  KT_SRC="$(find "$APP/src/main/kotlin" -name '*.kt' ! -name 'NexPdfViewerCompose.kt')"
+  kotlinc $KT_SRC -jvm-target 11 -no-reflect -classpath "$PLATFORM:$OUT/classes" -d "$OUT/classes"
+  KOTLIN_VERSION="$(kotlinc -version 2>&1 | sed -n 's/.*kotlinc-jvm \([0-9][0-9.]*\).*/\1/p')"
+  KOTLIN_DEP="<dependencies><dependency><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-stdlib</artifactId><version>${KOTLIN_VERSION:-2.0.21}</version><scope>runtime</scope></dependency></dependencies>"
+else
+  echo "› Kotlin skipped (kotlinc not found): the AAR has the Java API only" >&2
+fi
 (cd "$OUT/classes" && jar cf "$STAGE/classes.jar" .)
 
 cat > "$STAGE/AndroidManifest.xml" <<XML
@@ -65,13 +61,7 @@ cat > "$STAGE/AndroidManifest.xml" <<XML
 </manifest>
 XML
 : > "$STAGE/R.txt"
-cat > "$STAGE/proguard.txt" <<'PRO'
-# NexPDF: JNI entry points are looked up by name from native code.
--keep class com.nexdevit.nexpdf.NexPdfJni { native <methods>; *; }
--keep class com.nexdevit.nexpdf.NexPdfLicense { *; }
--keep class com.nexdevit.nexpdf.ui.NexPdfReaderActivity { *; }
--keep class com.nexdevit.nexpdf.ui.NexPdfUIConfig { *; }
-PRO
+cp "$APP/consumer-rules.pro" "$STAGE/proguard.txt"
 
 AAR="$OUT/$ARTIFACT-$VERSION.aar"
 (cd "$STAGE" && zip -q -r -X "$AAR" AndroidManifest.xml classes.jar R.txt proguard.txt jni)
@@ -88,6 +78,7 @@ cat > "$POM" <<XML
   <packaging>aar</packaging>
   <name>NexPDF for Android</name>
   <description>NexPDF Android SDK: native PDF engine, JNI API and the ready-made reader activity.</description>
+  $KOTLIN_DEP
 </project>
 XML
 

@@ -130,6 +130,22 @@ public final class SignaturePadView extends View {
     }
 
     /**
+     * The drawing as a transparent bitmap (no guide line or hint), cropped to the ink; null
+     * when nothing is drawn.
+     */
+    public android.graphics.Bitmap renderBitmap() {
+        if (strokes.isEmpty() || getWidth() <= 0 || getHeight() <= 0) return null;
+        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(getWidth(), getHeight(), android.graphics.Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(bmp);
+        Paint p = new Paint(ink);
+        p.setColor(color);
+        p.setStrokeWidth(widthPx);
+        Path tmp = new Path();
+        for (List<float[]> s : strokes) drawSmooth(c, s, 1f, 0f, 0f, p, tmp);
+        return SignatureImages.trim(bmp, Math.round(widthPx));
+    }
+
+    /**
      * Exports {"c":color,"a":aspect,"w":widthFraction,"s":[[x,y,x,y,…],…]} with coordinates in
      * 0..1 of the drawing's bounding box (y down).
      */

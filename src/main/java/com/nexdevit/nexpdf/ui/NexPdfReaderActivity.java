@@ -23,6 +23,7 @@ import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -48,6 +49,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayDeque;
@@ -72,6 +74,22 @@ public class NexPdfReaderActivity extends Activity {
     // ── Public API ─────────────────────────────────────────────────────────
     /** Intent extra: the UI configuration JSON (sdks/ui-config/schema.json). */
     public static final String EXTRA_CONFIG = "com.nexdevit.nexpdf.ui.CONFIG";
+
+    /**
+     * Intent extra (boolean): return the document when the reader closes. Start the reader with
+     * {@code startActivityForResult}; on finish it sets {@code RESULT_OK} with {@link #RESULT_MODIFIED}
+     * and, when the document was changed, {@link #RESULT_PATH} (the saved PDF, written to the app's
+     * cache directory; the caller owns that file and should delete it once read) and
+     * {@link #RESULT_NAME}. A document opened with a password is returned still protected by it.
+     * Without this extra the reader sets no result.
+     */
+    public static final String EXTRA_RETURN_DOCUMENT = "com.nexdevit.nexpdf.ui.RETURN_DOCUMENT";
+    /** Result extra (boolean): the document was changed in the reader. */
+    public static final String RESULT_MODIFIED = "com.nexdevit.nexpdf.ui.MODIFIED";
+    /** Result extra (String): absolute path of the saved PDF; present only when {@link #RESULT_MODIFIED} is true. */
+    public static final String RESULT_PATH = "com.nexdevit.nexpdf.ui.PATH";
+    /** Result extra (String): the document's file name. */
+    public static final String RESULT_NAME = "com.nexdevit.nexpdf.ui.NAME";
 
     /** Reader events: documentLoaded, documentChanged, modeChanged, pageChanged, customItemTapped. */
     public interface EventListener { void onEvent(String type, org.json.JSONObject data); }
@@ -222,9 +240,18 @@ public class NexPdfReaderActivity extends Activity {
     /** Stamp text chosen from annotationsConfig.stamps. */
     private String stampLabel = null;
     private final Map<String, float[]> styles = new HashMap<>(); // tool -> {argb, opacity, width}
-    private final ArrayDeque<byte[]> undoStack = new ArrayDeque<>();
-    private final ArrayDeque<byte[]> redoStack = new ArrayDeque<>();
+    private final ArrayDeque<Snapshot> undoStack = new ArrayDeque<>();
+    private final ArrayDeque<Snapshot> redoStack = new ArrayDeque<>();
     private byte[] pendingSave;
+    /** Password the document was opened with (memory only), so copies of it can be reopened. */
+    private volatile String docPassword;
+    /** The document differs from the file that was opened. */
+    private boolean docModified;
+    /** The document is what a fresh start would open again (the launching intent's file, or the sample). */
+    private boolean docFromLaunch;
+    /** The document's bytes at {@link #savedVersion}: one serialization per version, shared by undo, the render copy and saved state. */
+    private byte[] savedBytes;
+    private int savedVersion = -1;
 
     // ── Views ──────────────────────────────────────────────────────────────
     private int insetTop, insetBottom;
@@ -237,6 +264,8 @@ public class NexPdfReaderActivity extends Activity {
     private ZoomScrollView pageScroll;
     private LinearLayout pagesColumn;
     private final List<PdfPageTouchView> pageViews = new ArrayList<>();
+    /** Form fields edited on each page, laid over the page view (same index). */
+    private final List<FormFieldOverlay> fieldLayers = new ArrayList<>();
     private final List<Boolean> rendered = new ArrayList<>();
     private boolean chromeHidden = false;
 
@@ -414,6 +443,7 @@ public class NexPdfReaderActivity extends Activity {
         {"export_pptx", "Export to PowerPoint", "Exportar para PowerPoint", "Exportar a PowerPoint"},
         {"office_converted", "Converted to PDF", "Convertido para PDF", "Convertido a PDF"},
         {"office_failed", "Could not convert this Office file", "Não foi possível converter este ficheiro Office", "No se pudo convertir este archivo de Office"},
+        {"ebook_failed", "Could not convert this e-book", "Não foi possível converter este livro digital", "No se pudo convertir este libro electrónico"},
         {"pdfa_msg", "The document is converted to the PDF/A-2b archival standard.", "O documento é convertido para o padrão de arquivo PDF/A-2b.", "El documento se convierte al estándar de archivo PDF/A-2b."},
         {"pdfa_done", "Converted to PDF/A-2b", "Convertido para PDF/A-2b", "Convertido a PDF/A-2b"},
         {"watermark_text", "Watermark text", "Texto da marca de água", "Texto de la marca de agua"},
@@ -552,6 +582,15 @@ public class NexPdfReaderActivity extends Activity {
         {"export_form_xfdf", "Export form data (XFDF)", "Exportar dados do formulário (XFDF)", "Exportar datos del formulario (XFDF)"},
         {"import_form", "Import form data (FDF, XFDF, JSON)", "Importar dados do formulário (FDF, XFDF, JSON)", "Importar datos del formulario (FDF, XFDF, JSON)"},
         {"form_imported", "{n} fields imported", "{n} campos importados", "{n} campos importados"},
+        {"sig_add_title", "Add signature", "Adicionar assinatura", "Añadir firma"},
+        {"sig_tab_draw", "Draw", "Desenhar", "Dibujar"},
+        {"sig_tab_image", "Image", "Imagem", "Imagen"},
+        {"sig_tab_type", "Type", "Escrever", "Escribir"},
+        {"sig_type_hint", "Type your name", "Escreva o seu nome", "Escribe tu nombre"},
+        {"sig_choose_image", "Choose image", "Escolher imagem", "Elegir imagen"},
+        {"sig_drop_paper", "Remove white background", "Remover fundo branco", "Quitar fondo blanco"},
+        {"sig_field_added", "Signature added to the field", "Assinatura adicionada ao campo", "Firma añadida al campo"},
+        {"field_other", "Other…", "Outro…", "Otro…"},
     };
 
     // ── Lifecycle ──────────────────────────────────────────────────────────
@@ -571,7 +610,9 @@ public class NexPdfReaderActivity extends Activity {
             String why = NexPdfJni.lastError();
             toast(t("license_missing") + (why.isEmpty() ? "" : " (" + why + ")"));
         }
-        if (getIntent() != null && getIntent().getBooleanExtra("selftest", false)) SelfTest.run(this);
+        stateId = savedInstanceState != null ? savedInstanceState.getString(STATE_ID) : null;
+        if (stateId == null) stateId = java.util.UUID.randomUUID().toString();
+        pruneCache();
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(C_CANVAS);
@@ -600,7 +641,10 @@ public class NexPdfReaderActivity extends Activity {
         pageScroll.setListener(new ZoomScrollView.Listener() {
             @Override public void onViewportChanged() { onPagesScrolled(); }
             @Override public void onZoomCommitted(float zoom) { refreshAllPages(); }
-            @Override public void onSingleTap() { if (VIEWER.equals(mode)) toggleChrome(); }
+            @Override public void onSingleTap() {
+                // A tap on a form field (or one that ended field editing) is not a chrome toggle.
+                if (VIEWER.equals(mode) && !fieldGesture) toggleChrome();
+            }
         });
         content.addView(pageScroll, new FrameLayout.LayoutParams(-1, -1));
 
@@ -614,6 +658,10 @@ public class NexPdfReaderActivity extends Activity {
         pip.bottomMargin = dp(16);
         content.addView(pageIndicator, pip);
         pageIndicator.setOnClickListener(v -> openGoToPage());
+        loadingView = new android.widget.ProgressBar(this);
+        loadingView.setIndeterminate(true);
+        loadingView.setVisibility(View.GONE);
+        content.addView(loadingView, new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
         column.addView(content, new LinearLayout.LayoutParams(-1, 0, 1f));
 
         bottomHost = new LinearLayout(this);
@@ -642,33 +690,377 @@ public class NexPdfReaderActivity extends Activity {
         });
 
         setContentView(root);
-
-        if (!openFromIntent(getIntent())) {
-            doc = NexPdfJni.fromHtml(sampleHtml());
-            if (doc != 0) NexPdfJni.addBlankPage(doc);
-            else doc = openAsset("sample.pdf"); // HTML conversion needs a license; use the bundled copy
-            docName = "NexPDF.pdf";
-        }
         setMode(initialMode());
-        buildPages();
-        emitDoc("documentLoaded");
+
+        if (savedInstanceState != null) {
+            restorePage = savedInstanceState.getInt(STATE_PAGE, -1);
+            restoreMode = savedInstanceState.getString(STATE_MODE);
+        }
+        if (savedInstanceState != null && savedInstanceState.getBoolean(STATE_HAS_FILE) && stateFile().isFile()) {
+            // Recreated (process death, a configuration change the reader does not handle): the
+            // edited document comes back from the copy written in onSaveInstanceState.
+            String name = savedInstanceState.getString(STATE_NAME, docName);
+            boolean modified = savedInstanceState.getBoolean(STATE_MODIFIED);
+            File f = stateFile();
+            openAsync(() -> {
+                byte[] raw = readFile(f);
+                return raw == null ? Opened.failed("open_failed") : openRaw(raw, name, false);
+            }, false, modified);
+        } else if (!openFromIntent(getIntent(), true)) {
+            openSample();
+        }
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (openFromIntent(intent)) { buildPages(); emitDoc("documentLoaded"); }
+        openFromIntent(intent, false);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putString(STATE_ID, stateId);
+        out.putString(STATE_NAME, docName);
+        out.putInt(STATE_PAGE, currentPage);
+        out.putString(STATE_MODE, mode);
+        out.putBoolean(STATE_MODIFIED, docModified);
+        // An unchanged document is opened again from the launching intent (or is the sample).
+        if (doc == 0L || (!docModified && docFromLaunch)) return;
+        File f = stateFile();
+        if (stateWrittenVersion != docVersion || !f.isFile()) {
+            byte[] bytes = currentBytes();
+            if (bytes == null || !writeFile(f, bytes)) return;
+            stateWrittenVersion = docVersion;
+        }
+        out.putBoolean(STATE_HAS_FILE, true);
+    }
+
+    /** With {@link #EXTRA_RETURN_DOCUMENT}, hands the (edited) document back to the caller. */
+    @Override
+    public void finish() {
+        Intent in = getIntent();
+        if (in != null && in.getBooleanExtra(EXTRA_RETURN_DOCUMENT, false) && !resultDelivered) {
+            resultDelivered = true;
+            Intent data = new Intent();
+            data.putExtra(RESULT_NAME, docName);
+            boolean modified = docModified && doc != 0L;
+            if (modified) {
+                byte[] bytes = currentBytes();
+                File dir = new File(getCacheDir(), "nexpdf-results");
+                File f = new File(dir, baseName().replaceAll("[^A-Za-z0-9._ -]", "_") + "-" + System.currentTimeMillis() + ".pdf");
+                if (bytes != null && writeFile(f, bytes)) data.putExtra(RESULT_PATH, f.getAbsolutePath());
+                else modified = false;
+            }
+            data.putExtra(RESULT_MODIFIED, modified);
+            setResult(RESULT_OK, data);
+        }
+        super.finish();
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        if (isFinishing()) emit("closed", "filename", docName);
+        if (isFinishing()) {
+            emit("closed", "filename", docName);
+            File state = stateFile();
+            ioExec.execute(state::delete);
+        }
         if (current != null && current.get() == this) current = null;
+        openTicket++;
         if (doc != 0L) { NexPdfJni.free(doc); doc = 0L; }
         renderGen++;
         renderExec.execute(() -> { if (renderDoc != 0L) { NexPdfJni.free(renderDoc); renderDoc = 0L; } });
         renderExec.shutdown();
+        worker.shutdown();
+        clearHistory(undoStack);
+        clearHistory(redoStack);
+        File undoDir = undoDir();
+        ioExec.execute(() -> deleteTree(undoDir));
+        ioExec.shutdown();
+    }
+
+    // ── Background work, saved state and cache files ───────────────────────
+    private static final String STATE_ID = "nexpdf.state.id", STATE_NAME = "nexpdf.state.name", STATE_PAGE = "nexpdf.state.page",
+        STATE_MODE = "nexpdf.state.mode", STATE_MODIFIED = "nexpdf.state.modified", STATE_HAS_FILE = "nexpdf.state.file";
+    /** Names this reader's saved-state copy and undo directory; kept across recreation. */
+    private String stateId;
+    private int stateWrittenVersion = -1;
+    private boolean resultDelivered;
+    /** Page and mode to show once a restored document is open (-1 / null: none). */
+    private int restorePage = -1;
+    private String restoreMode;
+    private android.widget.ProgressBar loadingView;
+    /** Bumps on every open, so a slower earlier open cannot replace a later one. */
+    private int openTicket = 0;
+
+    /** Opening, conversion, OCR, signing, reflow: never on the main thread, never on the main thread's document. */
+    private final java.util.concurrent.ExecutorService worker = java.util.concurrent.Executors.newCachedThreadPool(r -> {
+        Thread th = new Thread(r, "nexpdf-work");
+        th.setPriority(Thread.NORM_PRIORITY - 1);
+        return th;
+    });
+    /** Undo snapshots and cache housekeeping (file writes off the main thread, in order). */
+    private final java.util.concurrent.ExecutorService ioExec = java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "nexpdf-io"));
+
+    private File stateFile() { return new File(new File(getCacheDir(), "nexpdf-state"), stateId + ".pdf"); }
+
+    private File undoDir() { return new File(new File(getCacheDir(), "nexpdf-undo"), stateId); }
+
+    private static boolean writeFile(File f, byte[] bytes) {
+        File dir = f.getParentFile();
+        if (dir != null && !dir.isDirectory() && !dir.mkdirs()) return false;
+        File tmp = new File(f.getPath() + ".tmp");
+        try (java.io.FileOutputStream os = new java.io.FileOutputStream(tmp)) {
+            os.write(bytes);
+            os.getFD().sync();
+        } catch (java.io.IOException e) {
+            tmp.delete();
+            return false;
+        }
+        return tmp.renameTo(f) || (f.delete() && tmp.renameTo(f));
+    }
+
+    private static byte[] readFile(File f) {
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            return readAll(in);
+        } catch (java.io.IOException e) {
+            return null;
+        }
+    }
+
+    private static byte[] readAll(InputStream in) throws java.io.IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[65536];
+        for (int n; (n = in.read(buf)) > 0; ) bos.write(buf, 0, n);
+        return bos.toByteArray();
+    }
+
+    private static void deleteTree(File f) {
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) deleteTree(k);
+        f.delete();
+    }
+
+    /** Removes saved-state copies and undo snapshots left behind by readers that were killed (older than two days). */
+    private void pruneCache() {
+        File cache = getCacheDir();
+        ioExec.execute(() -> {
+            long cutoff = System.currentTimeMillis() - 2L * 24 * 3600 * 1000;
+            for (String sub : new String[] {"nexpdf-state", "nexpdf-undo"}) {
+                File[] kids = new File(cache, sub).listFiles();
+                if (kids == null) continue;
+                for (File k : kids) if (k.lastModified() < cutoff) deleteTree(k);
+            }
+        });
+    }
+
+    private void showLoading(boolean on) {
+        if (loadingView != null) loadingView.setVisibility(on ? View.VISIBLE : View.GONE);
+    }
+
+    /** The result of opening a file off the main thread; the handle is owned by whoever receives it. */
+    private static final class Opened {
+        long handle;
+        byte[] raw;
+        String name;
+        String password;
+        String error;
+        boolean needsPassword, converted;
+
+        static Opened failed(String errorKey) { Opened o = new Opened(); o.error = errorKey; return o; }
+
+        void release() { if (handle != 0L) { NexPdfJni.free(handle); handle = 0L; } }
+    }
+
+    /**
+     * Opens or converts {@code raw} (worker thread). Word / Excel / PowerPoint files, EPUB /
+     * FictionBook / XPS books, CBZ comics and pictures become PDFs.
+     */
+    private static Opened openRaw(byte[] raw, String name, boolean convert) {
+        Opened o = new Opened();
+        o.raw = raw;
+        o.name = name;
+        int dot = name.lastIndexOf('.');
+        String pdfName = (dot > 0 ? name.substring(0, dot) : name) + ".pdf";
+        boolean book = convert && com.nexdevit.nexpdf.ZipKind.isBook(raw);
+        if (book || (convert && com.nexdevit.nexpdf.ZipKind.isZip(raw))) {
+            long h = book ? NexPdfJni.openEbook(raw) : NexPdfJni.openOffice(raw);
+            if (h == 0L) return Opened.failed(book ? "ebook_failed" : "office_failed");
+            o.handle = h;
+            o.raw = NexPdfJni.saveBytes(h);
+            o.name = pdfName;
+            o.converted = true;
+            return o;
+        }
+        long h = NexPdfJni.openBytes(raw);
+        if (h == 0L) {
+            if ("password required".equals(NexPdfJni.lastError())) { o.needsPassword = true; return o; }
+            return Opened.failed("open_failed");
+        }
+        o.handle = h;
+        if (convert && isPicture(raw)) {
+            // JPEG / PNG / TIFF: the core made a PDF with one page per picture.
+            o.raw = NexPdfJni.saveBytes(h);
+            o.name = pdfName;
+        }
+        return o;
+    }
+
+    /** Runs {@code open} on the worker and adopts its document on the main thread. */
+    private void openAsync(java.util.concurrent.Callable<Opened> open, boolean fromLaunch, boolean modified) {
+        int ticket = ++openTicket;
+        showLoading(true);
+        worker.execute(() -> {
+            Opened o;
+            try { o = open.call(); } catch (Throwable t) { o = Opened.failed("open_failed"); }
+            Opened res = o;
+            runOnUiThread(() -> {
+                if (isDestroyed() || ticket != openTicket) { res.release(); return; }
+                showLoading(false);
+                finishOpen(res, fromLaunch, modified);
+            });
+        });
+    }
+
+    private void finishOpen(Opened o, boolean fromLaunch, boolean modified) {
+        if (o.needsPassword) {
+            if (doc == 0L) openSample();
+            askPassword(o.raw, o.name, false, fromLaunch, modified);
+            return;
+        }
+        if (o.handle == 0L) {
+            toast(t(o.error != null ? o.error : "open_failed"));
+            if (doc == 0L) openSample();
+            return;
+        }
+        adoptDocument(o.handle, o.raw, o.name, o.password);
+        docFromLaunch = fromLaunch;
+        docModified = modified;
+        if (restoreMode != null) { setMode(restoreMode); restoreMode = null; }
+        if (restorePage >= 0) { currentPage = restorePage; restorePage = -1; }
+        buildPages();
+        emitDoc("documentLoaded");
+        if (o.converted) toast(t("office_converted"));
+    }
+
+    /** The bundled sample: generated from HTML, or the packaged PDF when HTML conversion is not licensed. */
+    private void openSample() {
+        long h = NexPdfJni.fromHtml(sampleHtml());
+        byte[] raw = null;
+        if (h != 0L) NexPdfJni.addBlankPage(h);
+        else {
+            try (InputStream in = getAssets().open("sample.pdf")) { raw = readAll(in); } catch (java.io.IOException ignored) { }
+            h = raw != null ? NexPdfJni.openBytes(raw) : 0L;
+        }
+        adoptDocument(h, raw, "NexPDF.pdf", null);
+        docFromLaunch = true;
+        if (restoreMode != null) { setMode(restoreMode); restoreMode = null; }
+        if (restorePage >= 0) { currentPage = restorePage; restorePage = -1; }
+        buildPages();
+        emitDoc("documentLoaded");
+    }
+
+    /** The document's bytes at the current version (serialized at most once per version); null on failure. */
+    private byte[] currentBytes() {
+        if (savedBytes == null || savedVersion != docVersion) {
+            byte[] b = doc != 0L ? NexPdfJni.saveBytes(doc) : null;
+            if (b == null || b.length == 0) return null;
+            savedBytes = b;
+            savedVersion = docVersion;
+        }
+        return savedBytes;
+    }
+
+    /** Opens a copy of the document from its bytes, with its password when it has one (any thread). */
+    private static long reopen(byte[] bytes, String password) {
+        if (bytes == null) return 0L;
+        long h = NexPdfJni.openBytes(bytes);
+        if (h == 0L && password != null) h = NexPdfJni.openBytesWithPassword(bytes, password);
+        return h;
+    }
+
+    /**
+     * Runs {@code work} on the worker with a private copy of the document (freed afterwards) and
+     * passes its result to {@code done} on the main thread, unless the reader is gone. The main
+     * thread's document is never touched off the main thread, so it can be freed or replaced at any time.
+     */
+    private <T> void onCopy(java.util.function.LongFunction<T> work, java.util.function.Consumer<T> done) {
+        byte[] bytes = currentBytes();
+        String pw = docPassword;
+        worker.execute(() -> {
+            long copy = reopen(bytes, pw);
+            T r = null;
+            try { if (copy != 0L) r = work.apply(copy); }
+            catch (RuntimeException ignored) { }
+            finally { if (copy != 0L) NexPdfJni.free(copy); }
+            T res = r;
+            runOnUiThread(() -> { if (!isDestroyed()) done.accept(res); });
+        });
+    }
+
+    // ── Undo snapshots (kept on disk, not in memory) ───────────────────────
+    private static final int UNDO_MAX_STEPS = 25;
+    /** Snapshot bytes kept for undo and redo together; the newest step is always kept. */
+    private static final long UNDO_MAX_BYTES = 192L * 1024 * 1024;
+
+    /** One document state for undo / redo: written to the cache directory off the main thread. */
+    private final class Snapshot {
+        private volatile byte[] mem;
+        private final File file;
+        final long size;
+        private volatile boolean dropped;
+
+        Snapshot(byte[] bytes) {
+            mem = bytes;
+            size = bytes.length;
+            file = new File(undoDir(), java.util.UUID.randomUUID().toString() + ".pdf");
+            ioExec.execute(() -> {
+                if (dropped) return;
+                if (writeFile(file, bytes)) mem = null; // the main thread's savedBytes may still hold the array
+                if (dropped) file.delete();
+            });
+        }
+
+        byte[] read() {
+            byte[] m = mem;
+            return m != null ? m : readFile(file);
+        }
+
+        void drop() {
+            dropped = true;
+            mem = null;
+            try { ioExec.execute(file::delete); } catch (java.util.concurrent.RejectedExecutionException e) { file.delete(); }
+        }
+    }
+
+    private void pushUndo(byte[] before) {
+        if (before == null) return;
+        undoStack.push(new Snapshot(before));
+        clearHistory(redoStack);
+        trimHistory();
+    }
+
+    private void trimHistory() {
+        long total = 0;
+        for (Snapshot s : undoStack) total += s.size;
+        for (Snapshot s : redoStack) total += s.size;
+        while (undoStack.size() > 1 && (undoStack.size() > UNDO_MAX_STEPS || total > UNDO_MAX_BYTES)) {
+            Snapshot s = undoStack.removeLast();
+            total -= s.size;
+            s.drop();
+        }
+    }
+
+    private void clearHistory(ArrayDeque<Snapshot> stack) {
+        for (Snapshot s : stack) s.drop();
+        stack.clear();
+    }
+
+    /** The document changed: new version, rendered again, reported as modified. */
+    private void documentEdited() {
+        docModified = true;
+        markDocChanged();
     }
 
     @Override
@@ -892,7 +1284,7 @@ public class NexPdfReaderActivity extends Activity {
         PdfPageTouchView.PdfBox box = hitsByPage.get(h[0]).get(h[1]);
         PageView pv = PageView.of(doc, h[0]);
         int yInPage = (int) pv.rectToView(v.getWidth() / pv.width, box.llx, box.lly, box.urx, box.ury)[1];
-        pageScroll.smoothScrollTo(pageScroll.getScrollX(), Math.max(0, v.getTop() + yInPage - pageScroll.getHeight() / 3));
+        pageScroll.smoothScrollTo(pageScroll.getScrollX(), Math.max(0, pageTop(h[0]) + yInPage - pageScroll.getHeight() / 3));
     }
 
     // ── Bottom toolbar ─────────────────────────────────────────────────────
@@ -1082,13 +1474,15 @@ public class NexPdfReaderActivity extends Activity {
 
     // ── Pages ──────────────────────────────────────────────────────────────
     private void buildPages() {
+        for (FormFieldOverlay layer : fieldLayers) layer.discard();
         pagesColumn.removeAllViews();
         pageViews.clear();
+        fieldLayers.clear();
         rendered.clear();
         wantedPages.clear();
+        requestedVersion.clear();
         renderGen++;
-        markDocChanged();
-        int n = Math.max(0, NexPdfJni.pageCount(doc));
+        int n = doc != 0L ? Math.max(0, NexPdfJni.pageCount(doc)) : 0;
         for (int i = 0; i < n; i++) {
             final int page = i;
             PdfPageTouchView v = new PdfPageTouchView(this);
@@ -1114,10 +1508,18 @@ public class NexPdfReaderActivity extends Activity {
                     if (mutate(page, () -> NexPdfJni.moveAnnotation(doc, a.num, a.gen, dx, dy))) toast(t("moved"));
                 }
             });
+            // The page and, over it, its form fields (edited in place).
+            FrameLayout holder = new FrameLayout(this);
+            holder.setClipChildren(false);
+            holder.addView(v, new FrameLayout.LayoutParams(-1, -2));
+            FormFieldOverlay fields = new FormFieldOverlay(this, v, fieldHost);
+            fields.setAccent(C_ACCENT);
+            holder.addView(fields, new FrameLayout.LayoutParams(-1, -1));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
             lp.bottomMargin = dp(10);
-            pagesColumn.addView(v, lp);
+            pagesColumn.addView(holder, lp);
             pageViews.add(v);
+            fieldLayers.add(fields);
             rendered.add(false);
         }
         currentPage = Math.max(0, Math.min(currentPage, n - 1));
@@ -1137,7 +1539,7 @@ public class NexPdfReaderActivity extends Activity {
         int center = sy + h / 2;
         for (int i = 0; i < pageViews.size(); i++) {
             PdfPageTouchView v = pageViews.get(i);
-            int top = v.getTop(), bottom = v.getBottom();
+            int top = pageTop(i), bottom = top + v.getHeight();
             if (top <= center && bottom + dp(10) >= center) currentPage = i;
             if (i == pageViews.size() - 1 && currentPage != lastEmittedPage) {
                 lastEmittedPage = currentPage;
@@ -1154,8 +1556,9 @@ public class NexPdfReaderActivity extends Activity {
 
     /*
      * Pages render on a background thread from a private copy of the document (reopened from the
-     * saved bytes after each change), so the main thread never shares the native document with
-     * it and scrolling stays smooth. If the copy cannot be opened, pages render synchronously.
+     * saved bytes after each change, with the document's password when it has one), so the main
+     * thread never shares the native document with it and scrolling stays smooth. If the copy
+     * cannot be opened, pages render synchronously.
      */
     private final java.util.concurrent.ExecutorService renderExec =
         java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
@@ -1173,7 +1576,27 @@ public class NexPdfReaderActivity extends Activity {
     /** Render thread only. */
     private long renderDoc = 0L;
 
+    /** Main thread: the document version each page's latest render was asked for. */
+    private final Map<Integer, Integer> requestedVersion = new HashMap<>();
+
     private void markDocChanged() { docVersion++; }
+
+    /** Queues a new render copy when the document changed since the last one; false when no copy can be made. */
+    private boolean ensureRenderCopy() {
+        if (!renderCopyFailed && snapshotVersion != docVersion) {
+            byte[] bytes = currentBytes();
+            if (bytes == null) renderCopyFailed = true;
+            else {
+                snapshotVersion = docVersion;
+                String pw = docPassword;
+                renderExec.execute(() -> {
+                    if (renderDoc != 0L) NexPdfJni.free(renderDoc);
+                    renderDoc = reopen(bytes, pw);
+                });
+            }
+        }
+        return !renderCopyFailed;
+    }
 
     private void renderPage(int i) {
         PdfPageTouchView v = pageViews.get(i);
@@ -1184,23 +1607,14 @@ public class NexPdfReaderActivity extends Activity {
         double dpi = Math.max(48, Math.min(widthPx * 72.0 / pw, 3072 * 72.0 / Math.max(pw, ph)));
         rendered.set(i, true);
         applyOverlay(i);
-        if (!renderCopyFailed && snapshotVersion != docVersion) {
-            byte[] bytes = NexPdfJni.saveBytes(doc);
-            if (bytes == null) renderCopyFailed = true;
-            else {
-                snapshotVersion = docVersion;
-                renderExec.execute(() -> {
-                    if (renderDoc != 0L) NexPdfJni.free(renderDoc);
-                    renderDoc = NexPdfJni.openBytes(bytes);
-                });
-            }
-        }
+        ensureRenderCopy();
         if (renderCopyFailed) {
             byte[] png = NexPdfJni.renderPagePng(doc, i, dpi);
             v.setPageData(png != null ? BitmapFactory.decodeByteArray(png, 0, png.length) : null, pv);
             return;
         }
         final int gen = renderGen, ver = docVersion;
+        requestedVersion.put(i, ver);
         wantedPages.add(i);
         renderExec.execute(() -> {
             if (gen != renderGen || !wantedPages.contains(i)) return;
@@ -1215,8 +1629,11 @@ public class NexPdfReaderActivity extends Activity {
             byte[] png = NexPdfJni.renderPagePng(renderDoc, i, dpi);
             Bitmap bmp = png != null ? BitmapFactory.decodeByteArray(png, 0, png.length) : null;
             runOnUiThread(() -> {
-                // A newer render of this page is queued after an edit; skip the stale one.
-                if (isDestroyed() || gen != renderGen || ver != docVersion || i >= pageViews.size() || !rendered.get(i)) return;
+                // Only a newer render of this same page makes this one stale. An edit elsewhere
+                // (a later docVersion) re-renders only the pages it touched, so dropping every
+                // older result would leave the other pages that were still queued blank (MOB-13).
+                Integer want = requestedVersion.get(i);
+                if (isDestroyed() || gen != renderGen || want == null || want != ver || i >= pageViews.size() || !rendered.get(i)) return;
                 pageViews.get(i).setPageData(bmp, pv);
                 applyOverlay(i);
             });
@@ -1273,6 +1690,163 @@ public class NexPdfReaderActivity extends Activity {
             for (PdfPageTouchView.AnnotBox a : loadAnnots(i)) if ("Text".equals(a.kind)) notes.add(a);
         }
         v.setNotes(notes);
+
+        if (i < fieldLayers.size()) fieldLayers.get(i).setFields(fieldsEditable() && rendered.get(i) ? formFields() : null, i);
+    }
+
+    // ── Form fields on the page ────────────────────────────────────────────
+    private List<FormField> formFieldsCache;
+    private int formFieldsVersion = -1;
+    /** The current gesture started on a form field (or ended field editing): no chrome toggle. */
+    private boolean fieldGesture = false;
+
+    /** The document's fields, read again after every change. */
+    private List<FormField> formFields() {
+        if (formFieldsCache == null || formFieldsVersion != docVersion) {
+            formFieldsVersion = docVersion;
+            String json = null;
+            try { json = NexPdfJni.formFieldsJson(doc); } catch (RuntimeException ignored) { }
+            formFieldsCache = FormField.parse(json);
+        }
+        return formFieldsCache;
+    }
+
+    /** Fields are filled on the page in the viewer, and in Forms mode when no tool is armed. */
+    private boolean fieldsEditable() {
+        if (ui.readOnly || measureKind != null || doc == 0L) return false;
+        return VIEWER.equals(mode) || (FORMS.equals(mode) && formTool == null);
+    }
+
+    /** Ends text-field editing (its value is committed) and hides the keyboard. */
+    private void releaseFieldFocus() {
+        View f = getCurrentFocus();
+        if (!(f instanceof EditText) || !(f.getParent() instanceof FormFieldOverlay)) return;
+        pagesColumn.setFocusableInTouchMode(true);
+        pagesColumn.requestFocus();
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null) imm.hideSoftInputFromWindow(f.getWindowToken(), 0);
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent e) {
+        // A touch outside the field being edited ends the editing (and commits the value).
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            fieldGesture = false; // a field view sets it again while it handles this touch
+            View f = getCurrentFocus();
+            if (f instanceof EditText && f.getParent() instanceof FormFieldOverlay) {
+                int[] at = new int[2];
+                f.getLocationOnScreen(at);
+                float x = e.getRawX() - at[0], y = e.getRawY() - at[1];
+                if (x < 0 || y < 0 || x > f.getWidth() || y > f.getHeight()) {
+                    fieldGesture = true;
+                    releaseFieldFocus();
+                }
+            }
+        }
+        return super.dispatchTouchEvent(e);
+    }
+
+    private final FormFieldOverlay.Host fieldHost = new FormFieldOverlay.Host() {
+        @Override public void onTextCommitted(FormField f, String value) {
+            if (doc == 0L || isDestroyed()) return;
+            fillField(f, value);
+        }
+
+        @Override public void onToggle(FormField f, FormField.Widget w) {
+            if (f.isCheckbox()) {
+                fillField(f, f.isOn(w) ? "false" : "true");
+            } else if (f.isRadio() && w.onState != null && !f.isOn(w)) {
+                fillField(f, w.onState);
+            }
+        }
+
+        @Override public void onChoice(FormField f, View anchor) { openFieldChoice(f, anchor); }
+
+        @Override public void onSignature(FormField f) {
+            if (f.signed) { showSignatures(); return; }
+            openFieldSignature(f);
+        }
+
+        @Override public void onFieldTouched() { fieldGesture = true; }
+    };
+
+    /** Sets a field (scripts and calculations run in the core) and re-renders every page. */
+    private boolean fillField(FormField f, String value) {
+        return mutate(-1, () -> NexPdfJni.fillFormField(doc, f.name, value));
+    }
+
+    /** Combo boxes: a popup under the field; list boxes: a single or multiple choice dialog. */
+    private void openFieldChoice(FormField f, View anchor) {
+        List<String> labels = new ArrayList<>();
+        for (FormField.Option o : f.options) labels.add(o.text);
+        if (f.combo && !f.multiSelect) {
+            if (f.editable) labels.add(t("field_other"));
+            android.widget.ListPopupWindow pop = new android.widget.ListPopupWindow(this);
+            pop.setAnchorView(anchor);
+            pop.setAdapter(new android.widget.ArrayAdapter<>(this, android.R.layout.simple_list_item_1, labels));
+            pop.setWidth(Math.max(anchor.getWidth(), dp(200)));
+            pop.setModal(true);
+            pop.setOnItemClickListener((parent, view, pos, id) -> {
+                pop.dismiss();
+                if (pos < f.options.size()) {
+                    fillField(f, f.options.get(pos).value);
+                } else {
+                    EditText in = new EditText(this);
+                    in.setSingleLine(true);
+                    in.setText(f.value);
+                    in.selectAll();
+                    alert().setTitle(f.name).setView(padded(in))
+                        .setPositiveButton(t("apply"), (x, w) -> fillField(f, in.getText().toString()))
+                        .setNegativeButton(t("cancel"), null).show();
+                }
+            });
+            pop.show();
+            return;
+        }
+        String[] items = labels.toArray(new String[0]);
+        if (f.multiSelect) {
+            boolean[] checked = new boolean[items.length];
+            for (int k = 0; k < items.length; k++) checked[k] = f.values.contains(f.options.get(k).value);
+            alert().setTitle(f.name)
+                .setMultiChoiceItems(items, checked, (d, which, on) -> checked[which] = on)
+                .setPositiveButton(t("apply"), (d, w) -> {
+                    JSONArray picked = new JSONArray();
+                    for (int k = 0; k < items.length; k++) if (checked[k]) picked.put(f.options.get(k).value);
+                    String json;
+                    try { json = new JSONObject().put(f.name, picked).toString(); } catch (org.json.JSONException ex) { return; }
+                    mutate(-1, () -> NexPdfJni.importFormJson(doc, json) > 0);
+                })
+                .setNegativeButton(t("cancel"), null)
+                .show();
+        } else {
+            int sel = -1;
+            for (int k = 0; k < f.options.size(); k++) if (f.options.get(k).value.equals(f.value)) sel = k;
+            alert().setTitle(f.name)
+                .setSingleChoiceItems(items, sel, (d, which) -> {
+                    d.dismiss();
+                    fillField(f, f.options.get(which).value);
+                })
+                .setNegativeButton(t("cancel"), null)
+                .show();
+        }
+    }
+
+    private static final int REQ_SIG_IMAGE = 49;
+    private java.util.function.Consumer<Bitmap> pendingSigImage;
+
+    /** "Add signature" (Draw / Image / Type) for a signature field; the picture goes into the field unsigned. */
+    private void openFieldSignature(FormField f) {
+        SignatureDialog.show(this, f.name, this::t, C_ACCENT, done -> {
+            pendingSigImage = done;
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("image/*");
+            startActivityForResult(i, REQ_SIG_IMAGE);
+        }, bmp -> {
+            byte[] rgba = SignatureImages.rgba(bmp);
+            int w = bmp.getWidth(), h = bmp.getHeight();
+            if (mutate(-1, () -> NexPdfJni.setSignatureAppearance(doc, f.name, rgba, w, h))) toast(t("sig_field_added"));
+        });
     }
 
     private List<PdfPageTouchView.AnnotBox> loadAnnots(int page) {
@@ -1356,9 +1930,16 @@ public class NexPdfReaderActivity extends Activity {
         pageIndicator.setText((currentPage + 1) + " / " + pageViews.size());
     }
 
+    /** Top of page {@code i} in the page column (pages sit in a holder with their form fields). */
+    private int pageTop(int i) {
+        View v = pageViews.get(i);
+        View holder = v.getParent() instanceof View ? (View) v.getParent() : v;
+        return holder == pagesColumn ? v.getTop() : holder.getTop() + v.getTop();
+    }
+
     private void scrollToPage(int i, boolean smooth) {
         if (i < 0 || i >= pageViews.size()) return;
-        int y = Math.max(0, pageViews.get(i).getTop() - dp(10));
+        int y = Math.max(0, pageTop(i) - dp(10));
         if (smooth) pageScroll.smoothScrollTo(pageScroll.getScrollX(), y); else pageScroll.scrollTo(pageScroll.getScrollX(), y);
         currentPage = i;
         updateIndicator();
@@ -1516,7 +2097,7 @@ public class NexPdfReaderActivity extends Activity {
                 final int[] n = {0};
                 boolean ok = mutate(-1, () -> (n[0] = NexPdfJni.redactMatches(doc, query, mode, redactWhite)) >= 0);
                 if (!ok) return;
-                if (n[0] == 0 && !undoStack.isEmpty()) { undoStack.pop(); updateUndoButtons(); }
+                if (n[0] == 0 && !undoStack.isEmpty()) { undoStack.pop().drop(); updateUndoButtons(); }
                 toast(t("redacted_n").replace("{n}", String.valueOf(n[0])));
             })
             .setNegativeButton(t("cancel"), null).show();
@@ -1667,21 +2248,25 @@ public class NexPdfReaderActivity extends Activity {
 
     // ── Undo / redo (document snapshots) ───────────────────────────────────
     /** Runs a document edit with an undo snapshot; page < 0 re-renders every page. */
+    /*
+     * The state before an edit is the document's bytes at the current version, which the render
+     * copy has usually serialized already (currentBytes), so an edit costs one serialization, not
+     * two. Snapshots go to the cache directory off the main thread and the history is capped by
+     * steps and bytes (UNDO_MAX_STEPS, UNDO_MAX_BYTES), instead of 25 full copies in memory.
+     */
     private boolean mutate(int page, java.util.function.BooleanSupplier op) {
-        byte[] before = NexPdfJni.saveBytes(doc);
+        byte[] before = currentBytes();
         boolean ok;
         try { ok = op.getAsBoolean(); } catch (RuntimeException ex) { ok = false; }
         if (!ok) {
             String why = NexPdfJni.lastError();
+            // A failed edit may have changed part of the document: drop the cached bytes.
+            markDocChanged();
             toast(why.contains("license") ? t("license_required") : why.isEmpty() ? t("action_failed") : why);
             return false;
         }
-        if (before != null) {
-            undoStack.push(before);
-            while (undoStack.size() > 25) undoStack.removeLast();
-            redoStack.clear();
-        }
-        markDocChanged();
+        pushUndo(before);
+        documentEdited();
         if (page >= 0) refreshPage(page); else refreshAllPages();
         updateUndoButtons();
         emitDoc("documentChanged");
@@ -1690,15 +2275,12 @@ public class NexPdfReaderActivity extends Activity {
 
     /** Same as {@link #mutate} for edits that change the page list. */
     private boolean mutateStructure(java.util.function.BooleanSupplier op) {
-        byte[] before = NexPdfJni.saveBytes(doc);
+        byte[] before = currentBytes();
         boolean ok;
         try { ok = op.getAsBoolean(); } catch (RuntimeException ex) { ok = false; }
-        if (!ok) { toast(t("action_failed")); return false; }
-        if (before != null) {
-            undoStack.push(before);
-            while (undoStack.size() > 25) undoStack.removeLast();
-            redoStack.clear();
-        }
+        if (!ok) { markDocChanged(); toast(t("action_failed")); buildPages(); return false; }
+        pushUndo(before);
+        documentEdited();
         buildPages();
         updateUndoButtons();
         emitDoc("documentChanged");
@@ -1708,15 +2290,20 @@ public class NexPdfReaderActivity extends Activity {
     private void undo() { swapState(undoStack, redoStack); }
     private void redo() { swapState(redoStack, undoStack); }
 
-    private void swapState(ArrayDeque<byte[]> from, ArrayDeque<byte[]> to) {
+    private void swapState(ArrayDeque<Snapshot> from, ArrayDeque<Snapshot> to) {
         if (from.isEmpty()) { toast(t("nothing")); return; }
-        byte[] current = NexPdfJni.saveBytes(doc);
-        long h = NexPdfJni.openBytes(from.peek());
+        byte[] current = currentBytes();
+        byte[] target = from.peek().read();
+        // Protected documents stay protected in their snapshots: reopen with the password.
+        long h = reopen(target, docPassword);
         if (h == 0L) { toast(t("action_failed")); return; }
-        from.pop();
-        if (current != null) to.push(current);
+        from.pop().drop();
+        if (current != null) { to.push(new Snapshot(current)); trimHistory(); }
         NexPdfJni.free(doc);
         doc = h;
+        documentEdited();
+        savedBytes = target;
+        savedVersion = docVersion;
         int keep = currentPage;
         buildPages();
         currentPage = Math.min(keep, pageViews.size() - 1);
@@ -2029,14 +2616,11 @@ public class NexPdfReaderActivity extends Activity {
 
     private void openReflow() {
         toast(t("reflow") + "…");
-        final long h = doc;
-        new Thread(() -> {
-            String html = NexPdfJni.reflowHtml(h, "{\"images\":true,\"title\":\"\"}");
-            runOnUiThread(() -> {
-                if (html == null || html.isEmpty()) { toast(t("reflow_failed")); return; }
-                showReflow(html);
-            });
-        }).start();
+        // On a private copy: the reader may edit, replace or free its document meanwhile.
+        onCopy(copy -> NexPdfJni.reflowHtml(copy, "{\"images\":true,\"title\":\"\"}"), html -> {
+            if (html == null || html.isEmpty()) { toast(t("reflow_failed")); return; }
+            showReflow(html);
+        });
     }
 
     private void showReflow(String html) {
@@ -2304,10 +2888,50 @@ public class NexPdfReaderActivity extends Activity {
     private void closeGrid() {
         gridOverlay.setVisibility(View.GONE);
         gridOverlay.removeAllViews();
+        gridGen++;
+    }
+
+    /** Thumbnails of the document at {@link #thumbsVersion} (main thread). */
+    private final android.util.LruCache<Integer, Bitmap> thumbs =
+        new android.util.LruCache<Integer, Bitmap>((int) Math.min(Integer.MAX_VALUE, Runtime.getRuntime().maxMemory() / 8)) {
+            @Override protected int sizeOf(Integer key, Bitmap b) { return b.getByteCount(); }
+        };
+    private int thumbsVersion = -1;
+    /** Bumps when the grid is rebuilt or closed, so queued thumbnails for old cells are skipped. */
+    private volatile int gridGen = 0;
+
+    /**
+     * Shows page {@code i}'s thumbnail in {@code iv}: from the cache, else rendered on the render
+     * thread from the render copy (decoded there too), so opening the grid or toggling a selection
+     * never renders on the main thread.
+     */
+    private void loadThumb(int i, int maxDim, ImageView iv) {
+        if (thumbsVersion != docVersion) { thumbs.evictAll(); thumbsVersion = docVersion; }
+        Bitmap cached = thumbs.get(i);
+        if (cached != null) { iv.setImageBitmap(cached); return; }
+        if (!ensureRenderCopy()) {
+            byte[] png = NexPdfJni.renderThumbPng(doc, i, maxDim);
+            Bitmap b = png != null ? BitmapFactory.decodeByteArray(png, 0, png.length) : null;
+            if (b != null) { thumbs.put(i, b); iv.setImageBitmap(b); }
+            return;
+        }
+        final int gen = gridGen, ver = docVersion;
+        renderExec.execute(() -> {
+            if (gen != gridGen || renderDoc == 0L) return;
+            byte[] png = NexPdfJni.renderThumbPng(renderDoc, i, maxDim);
+            Bitmap b = png != null ? BitmapFactory.decodeByteArray(png, 0, png.length) : null;
+            if (b == null) return;
+            runOnUiThread(() -> {
+                if (isDestroyed() || ver != docVersion) return;
+                if (thumbsVersion == ver) thumbs.put(i, b);
+                if (gen == gridGen) iv.setImageBitmap(b);
+            });
+        });
     }
 
     private void renderGrid() {
         gridOverlay.removeAllViews();
+        gridGen++;
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
 
@@ -2360,8 +2984,9 @@ public class NexPdfReaderActivity extends Activity {
             frame.setPadding(dp(sel ? 2 : 1), dp(sel ? 2 : 1), dp(sel ? 2 : 1), dp(sel ? 2 : 1));
             ImageView iv = new ImageView(this);
             iv.setAdjustViewBounds(true);
-            byte[] png = NexPdfJni.renderThumbPng(doc, i, thumbMax);
-            if (png != null) iv.setImageBitmap(BitmapFactory.decodeByteArray(png, 0, png.length));
+            PageView tpv = PageView.of(doc, i);
+            iv.setMinimumHeight((int) (cellW * Math.min(2.0, tpv.height / Math.max(1.0, tpv.width))) - dp(16));
+            loadThumb(i, thumbMax, iv);
             frame.addView(iv, new FrameLayout.LayoutParams(-1, -2));
             if (gridEditing) {
                 View badge = new View(this) {
@@ -2471,7 +3096,7 @@ public class NexPdfReaderActivity extends Activity {
             {"paperclip", t("attachments"), "attachments", false, (Runnable) this::openAttachments},
             {"info", t("doc_info"), "info", false, (Runnable) this::showDocInfo},
             {"tune", t("properties"), "properties", true, (Runnable) this::openPropertiesDialog},
-            {"save", t("save_as"), "share", false, (Runnable) () -> startSave(NexPdfJni.saveBytes(doc), docName, "application/pdf")},
+            {"save", t("save_as"), "share", false, (Runnable) () -> startSave(currentBytes(), docName, "application/pdf")},
             {"lock", t("security"), "security", true, (Runnable) this::openSecurityDialog},
             {"unlock", t("pw_remove"), "security", true, (Runnable) this::confirmRemovePassword},
             {"signature", t("sig_hand"), "handSignature", true, (Runnable) () -> { if (!ANNOT.equals(mode)) setMode(ANNOT); openSignatureSheet(); }},
@@ -2768,8 +3393,10 @@ public class NexPdfReaderActivity extends Activity {
     }
 
     private void runOcr(int page, boolean force) {
-        byte[] before = NexPdfJni.saveBytes(doc);
+        byte[] before = currentBytes();
         if (before == null) { toast(t("action_failed")); return; }
+        String pw = docPassword;
+        int startVersion = docVersion;
         org.json.JSONObject o = new org.json.JSONObject();
         try {
             o.put("engine", "builtin");
@@ -2778,11 +3405,17 @@ public class NexPdfReaderActivity extends Activity {
         } catch (org.json.JSONException ignored) { }
         AlertDialog wait = alert().setMessage(t("ocr_working")).setCancelable(false).show();
         // Recognition takes a few seconds per page: work on a copy off the UI thread, then swap.
-        new Thread(() -> {
-            long copy = NexPdfJni.openBytes(before);
+        worker.execute(() -> {
+            long copy = reopen(before, pw);
             String report = copy == 0L ? null : NexPdfJni.ocrJson(copy, o.toString());
             String why = NexPdfJni.lastError();
             runOnUiThread(() -> {
+                // The reader is gone, or its document was replaced meanwhile: the copy is not wanted.
+                if (isDestroyed() || docVersion != startVersion) {
+                    if (copy != 0L) NexPdfJni.free(copy);
+                    if (!isDestroyed()) { wait.dismiss(); toast(t("action_failed")); }
+                    return;
+                }
                 wait.dismiss();
                 if (report == null || report.isEmpty()) {
                     if (copy != 0L) NexPdfJni.free(copy);
@@ -2807,16 +3440,16 @@ public class NexPdfReaderActivity extends Activity {
                     toast(String.format(Locale.getDefault(), t("ocr_nothing"), skipped));
                     return;
                 }
-                undoStack.push(before);
-                while (undoStack.size() > 25) undoStack.removeLast();
-                redoStack.clear();
+                pushUndo(before);
                 NexPdfJni.free(doc);
                 doc = copy;
+                documentEdited();
                 int keep = currentPage;
                 buildPages();
                 currentPage = Math.min(keep, pageViews.size() - 1);
                 pagesColumn.post(() -> scrollToPage(currentPage, false));
                 updateUndoButtons();
+                emitDoc("documentChanged");
                 String title = String.format(Locale.getDefault(), t("ocr_done"), words, pages);
                 TextView tv = new TextView(this);
                 tv.setText(text.toString().trim());
@@ -2836,7 +3469,7 @@ public class NexPdfReaderActivity extends Activity {
                     .setPositiveButton(t("done"), null)
                     .show();
             });
-        }).start();
+        });
     }
 
     private void runOptimize() {
@@ -2935,21 +3568,23 @@ public class NexPdfReaderActivity extends Activity {
             String label = cn.isEmpty() ? who : cn;
             dlg.dismiss();
             AlertDialog wait = alert().setMessage(t("sign_working")).setCancelable(false).show();
-            // TSA and OCSP/CRL go over the network: keep it off the UI thread.
-            new Thread(() -> {
-                byte[] signed = NexPdfJni.signPkcs12(doc, cert, pw, o.toString());
-                String why = NexPdfJni.lastError();
-                runOnUiThread(() -> {
-                    wait.dismiss();
-                    if (signed == null || signed.length == 0) {
-                        toast(why.contains("license") ? t("license_required") : t("action_failed") + (why.isEmpty() ? "" : ": " + why));
-                        return;
-                    }
-                    toast(String.format(Locale.getDefault(), t("sign_done"), label));
-                    // Written byte-for-byte: re-saving through the document handle would break the signature.
-                    startSave(signed, baseName() + "-signed.pdf", "application/pdf");
-                });
-            }).start();
+            // TSA and OCSP/CRL go over the network: keep it off the UI thread, on a private copy
+            // (the reader's own document may be edited or freed meanwhile).
+            onCopy(copy -> {
+                byte[] signed = NexPdfJni.signPkcs12(copy, cert, pw, o.toString());
+                return new Object[] {signed, NexPdfJni.lastError()};
+            }, res -> {
+                wait.dismiss();
+                byte[] signed = res != null ? (byte[]) res[0] : null;
+                String why = res != null ? (String) res[1] : "";
+                if (signed == null || signed.length == 0) {
+                    toast(why.contains("license") ? t("license_required") : t("action_failed") + (why.isEmpty() ? "" : ": " + why));
+                    return;
+                }
+                toast(String.format(Locale.getDefault(), t("sign_done"), label));
+                // Written byte-for-byte: re-saving through the document handle would break the signature.
+                startSave(signed, baseName() + "-signed.pdf", "application/pdf");
+            });
         }));
         dlg.show();
     }
@@ -3073,15 +3708,16 @@ public class NexPdfReaderActivity extends Activity {
     private void addLtvToOpened() {
         byte[] src = openedBytes;
         AlertDialog wait = alert().setMessage(t("sign_working")).setCancelable(false).show();
-        new Thread(() -> {
+        worker.execute(() -> {
             byte[] out = NexPdfJni.addLtv(src);
             String why = NexPdfJni.lastError();
             runOnUiThread(() -> {
+                if (isDestroyed()) return;
                 wait.dismiss();
                 if (out == null || out.length == 0) { toast(t("action_failed") + (why.isEmpty() ? "" : ": " + why)); return; }
                 startSave(out, baseName() + "-ltv.pdf", "application/pdf");
             });
-        }).start();
+        });
     }
 
     private void exportXfdf() {
@@ -3302,6 +3938,12 @@ public class NexPdfReaderActivity extends Activity {
             org.json.JSONObject f = fields.optJSONObject(i);
             if (f == null) continue;
             String kind = f.optString("kind");
+            if ("signature".equals(kind) && !f.optBoolean("signed") && !f.optBoolean("read_only")) {
+                FormField sf = FormField.parse(f);
+                shown++;
+                box.addView(sheetRow("f_signature", sf.name + "   ·   " + t("sig_add_title"), C_TEXT, v -> { d[0].dismiss(); openFieldSignature(sf); }));
+                continue;
+            }
             if ("button".equals(kind) || "signature".equals(kind)) continue;
             shown++;
             String name = f.optString("name");
@@ -3533,8 +4175,8 @@ public class NexPdfReaderActivity extends Activity {
 
     /** Encrypts a throw-away copy so the document on screen stays editable. */
     private void saveEncryptedCopy(String password) {
-        byte[] plain = NexPdfJni.saveBytes(doc);
-        long copy = plain != null ? NexPdfJni.openBytes(plain) : 0L;
+        byte[] plain = currentBytes();
+        long copy = reopen(plain, docPassword);
         if (copy == 0L) { toast(t("action_failed")); return; }
         try {
             if (!NexPdfJni.encryptAes256(copy, password, password)) { toast(t("action_failed")); return; }
@@ -3554,6 +4196,8 @@ public class NexPdfReaderActivity extends Activity {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "application/epub+zip", "application/x-fictionbook+xml", "application/x-cbz", "application/vnd.comicbook+zip",
+            "application/vnd.ms-xpsdocument", "application/oxps",
             "image/jpeg", "image/png", "image/tiff"});
         startActivityForResult(i, REQ_OPEN);
     }
@@ -3571,6 +4215,16 @@ public class NexPdfReaderActivity extends Activity {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if (req == REQ_SIG_IMAGE) {
+            java.util.function.Consumer<Bitmap> done = pendingSigImage;
+            pendingSigImage = null;
+            Bitmap bmp = null;
+            if (res == RESULT_OK && data != null && data.getData() != null) {
+                try { bmp = decodeScaled(data.getData(), SignatureImages.MAX_SIDE); } catch (Exception e) { toast(t("action_failed")); }
+            }
+            if (done != null) done.accept(bmp);
+            return;
+        }
         if (res != RESULT_OK || data == null || data.getData() == null) { pendingSave = null; return; }
         Uri uri = data.getData();
         if (req == REQ_ATTACH) {
@@ -3586,7 +4240,7 @@ public class NexPdfReaderActivity extends Activity {
         } else if (req == REQ_CERT) {
             onCertPicked(uri);
         } else if (req == REQ_OPEN) {
-            if (openUri(uri)) buildPages();
+            openUri(uri, false);
         } else if (req == REQ_SAVE && pendingSave != null) {
             try (OutputStream os = getContentResolver().openOutputStream(uri, "wt")) {
                 if (os == null) throw new java.io.IOException("no stream");
@@ -3600,9 +4254,11 @@ public class NexPdfReaderActivity extends Activity {
         }
     }
 
-    private boolean openFromIntent(Intent intent) {
+    /** Starts opening the intent's document; false when the intent carries none. */
+    private boolean openFromIntent(Intent intent, boolean launch) {
         if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction()) || intent.getData() == null) return false;
-        return openUri(intent.getData());
+        openUri(intent.getData(), launch);
+        return true;
     }
 
     private static boolean isPicture(byte[] b) {
@@ -3612,47 +4268,21 @@ public class NexPdfReaderActivity extends Activity {
             || (b0 == 'I' && b1 == 'I' && b2 == 42 && b3 == 0) || (b0 == 'M' && b1 == 'M' && b2 == 0 && b3 == 42);
     }
 
-    private boolean openUri(Uri uri) {
-        try (InputStream is = getContentResolver().openInputStream(uri)) {
-            if (is == null) throw new java.io.IOException("no stream");
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buf = new byte[16384];
-            int n;
-            while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
-            byte[] raw = bos.toByteArray();
-            // Word, Excel and PowerPoint files (ZIP packages) are converted to PDF on open.
-            if (raw.length > 4 && raw[0] == 'P' && raw[1] == 'K' && raw[2] == 3 && raw[3] == 4) {
-                long oh = NexPdfJni.openOffice(raw);
-                if (oh == 0L) { toast(t("office_failed")); return false; }
-                String name = displayName(uri);
-                int dot = name.lastIndexOf('.');
-                adoptDocument(oh, NexPdfJni.saveBytes(oh), (dot > 0 ? name.substring(0, dot) : name) + ".pdf");
-                toast(t("office_converted"));
-                return true;
+    /** Reads, opens and (for Office files, books, comics and pictures) converts {@code uri} off the main thread. */
+    private void openUri(Uri uri, boolean launch) {
+        android.content.ContentResolver cr = getContentResolver();
+        openAsync(() -> {
+            byte[] raw;
+            try (InputStream is = cr.openInputStream(uri)) {
+                if (is == null) return Opened.failed("open_failed");
+                raw = readAll(is);
             }
-            long h = NexPdfJni.openBytes(raw);
-            if (h == 0L) {
-                if ("password required".equals(NexPdfJni.lastError())) { askPassword(raw, displayName(uri), false); }
-                else toast(t("open_failed"));
-                return false;
-            }
-            if (isPicture(raw)) {
-                // JPEG / PNG / TIFF: the core made a PDF with one page per picture.
-                String name = displayName(uri);
-                int dot = name.lastIndexOf('.');
-                adoptDocument(h, NexPdfJni.saveBytes(h), (dot > 0 ? name.substring(0, dot) : name) + ".pdf");
-                return true;
-            }
-            adoptDocument(h, raw, displayName(uri));
-            return true;
-        } catch (Exception ex) {
-            toast(t("open_failed"));
-            return false;
-        }
+            return openRaw(raw, displayName(uri), true);
+        }, launch, false);
     }
 
     /** Asks for the password of a protected PDF and opens it. */
-    private void askPassword(byte[] raw, String name, boolean wrong) {
+    private void askPassword(byte[] raw, String name, boolean wrong, boolean launch, boolean modified) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         TextView msg = new TextView(this);
@@ -3673,14 +4303,28 @@ public class NexPdfReaderActivity extends Activity {
         AlertDialog dlg = alert().setTitle(t("pw_title"))
             .setView(padded(box))
             .setPositiveButton(t("pw_open"), (d, w) -> {
-                long h = NexPdfJni.openBytesWithPassword(raw, pw.getText().toString());
-                if (h == 0L) {
-                    if ("incorrect password".equals(NexPdfJni.lastError())) askPassword(raw, name, true);
-                    else toast(t("open_failed"));
-                    return;
-                }
-                adoptDocument(h, raw, name);
-                buildPages();
+                String password = pw.getText().toString();
+                int ticket = ++openTicket;
+                showLoading(true);
+                worker.execute(() -> {
+                    long h = NexPdfJni.openBytesWithPassword(raw, password);
+                    String why = NexPdfJni.lastError();
+                    runOnUiThread(() -> {
+                        if (isDestroyed() || ticket != openTicket) { if (h != 0L) NexPdfJni.free(h); return; }
+                        showLoading(false);
+                        if (h == 0L) {
+                            if ("incorrect password".equals(why)) askPassword(raw, name, true, launch, modified);
+                            else toast(t("open_failed"));
+                            return;
+                        }
+                        Opened o = new Opened();
+                        o.handle = h;
+                        o.raw = raw;
+                        o.name = name;
+                        o.password = password;
+                        finishOpen(o, launch, modified);
+                    });
+                });
             })
             .setNegativeButton(t("cancel"), null)
             .create();
@@ -3696,13 +4340,13 @@ public class NexPdfReaderActivity extends Activity {
         alert().setTitle(t("pw_remove"))
             .setMessage(t("pw_remove_msg"))
             .setPositiveButton(t("apply"), (d, w) -> {
-                if (NexPdfJni.removePassword(doc, null)) { toast(t("pw_removed")); return; }
+                if (NexPdfJni.removePassword(doc, null)) { passwordRemoved(); return; }
                 // Opened with the user password: ask for the owner password.
                 EditText pw = passwordField(t("pw_owner"));
                 alert().setTitle(t("pw_remove"))
                     .setView(padded(pw))
                     .setPositiveButton(t("apply"), (d2, w2) -> {
-                        if (NexPdfJni.removePassword(doc, pw.getText().toString())) toast(t("pw_removed"));
+                        if (NexPdfJni.removePassword(doc, pw.getText().toString())) passwordRemoved();
                         else toast(t("pw_wrong"));
                     })
                     .setNegativeButton(t("cancel"), null)
@@ -3712,19 +4356,31 @@ public class NexPdfReaderActivity extends Activity {
             .show();
     }
 
-    private void adoptDocument(long h, byte[] raw, String name) {
-            openedBytes = raw;
-            if (doc != 0L) NexPdfJni.free(doc);
-            doc = h;
-            docName = name;
-            currentPage = 0;
-            undoStack.clear();
-            redoStack.clear();
-            hitsByPage.clear();
-            hitOrder.clear();
-            hitIdx = -1;
-            lastEmittedPage = -1;
-            if (titleView != null) { setMode(initialMode()); }
+    private void passwordRemoved() {
+        documentEdited();
+        refreshAllPages();
+        emitDoc("documentChanged");
+        toast(t("pw_removed"));
+    }
+
+    /** Makes {@code h} the reader's document (main thread); the caller then calls {@link #buildPages}. */
+    private void adoptDocument(long h, byte[] raw, String name, String password) {
+        openedBytes = raw;
+        if (doc != 0L) NexPdfJni.free(doc);
+        doc = h;
+        docPassword = password;
+        docName = name;
+        docModified = false;
+        currentPage = 0;
+        markDocChanged();
+        clearHistory(undoStack);
+        clearHistory(redoStack);
+        updateUndoButtons();
+        hitsByPage.clear();
+        hitOrder.clear();
+        hitIdx = -1;
+        lastEmittedPage = -1;
+        if (titleView != null) { setMode(initialMode()); }
     }
 
     private String displayName(Uri uri) {
@@ -3967,18 +4623,6 @@ public class NexPdfReaderActivity extends Activity {
         if (lastToast != null) lastToast.cancel();
         lastToast = Toast.makeText(this, msg, Toast.LENGTH_SHORT);
         lastToast.show();
-    }
-
-    private long openAsset(String name) {
-        try (java.io.InputStream in = getAssets().open(name)) {
-            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
-            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
-            openedBytes = out.toByteArray();
-            return NexPdfJni.openBytes(openedBytes);
-        } catch (java.io.IOException e) {
-            return 0L;
-        }
     }
 
     private String sampleHtml() {

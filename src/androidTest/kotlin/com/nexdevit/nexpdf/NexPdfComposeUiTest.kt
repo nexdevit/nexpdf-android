@@ -2,46 +2,45 @@ package com.nexdevit.nexpdf.android
 
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
 /**
- * Instrumented Android Jetpack Compose UI Test for NexPdfViewerScreen.
- * Verifies all 3 mobile workflows: Annotations 18-tool dock (incl. Sound),
- * Docs Editor multi-select grid (Insert/Replace/Extract/Reverse/Copy/Rotate/Delete),
- * and Content Editor Text Properties sheet.
+ * Instrumented Jetpack Compose UI test for NexPdfViewerScreen: every control changes the document
+ * (page editor actions, page navigation), and the page renders off the main thread.
  */
 class NexPdfComposeUiTest {
     @get:Rule
     val composeRule = createComposeRule()
 
     @Test
-    fun mobileViewerAnnotationsDocsEditorAndContentEditorWork() {
+    fun pageEditorActionsChangeTheDocument() {
         val doc = NexPdfAndroidDocument.fromHtml("<h1>Android UI Test</h1><p>Mobile PDF SDK</p>")
-        composeRule.setContent {
-            NexPdfViewerScreen(document = doc)
-        }
+        val start = doc.pageCount
+        composeRule.setContent { NexPdfViewerScreen(document = doc) }
 
-        // 1. Verify Annotations bottom dock tools (including Sound, Squiggly, Undo, Redo)
-        composeRule.onNodeWithText("Annotations").assertIsDisplayed()
-        composeRule.onNodeWithText("Highlight").assertIsDisplayed().performClick()
-        composeRule.onNodeWithText("Sound").assertIsDisplayed().performClick()
+        // The page renders in the background, then the navigation shows the page count.
+        composeRule.waitUntil(5_000) { composeRule.onAllNodesWithContentDescription("PDF Page").fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithText("1 / $start").assertIsDisplayed()
 
-        // 2. Switch to Docs Editor and verify 7-action bottom bar
+        // Pages: Insert adds a page, Duplicate copies the selected one, Delete removes it again.
         composeRule.onNodeWithText("Pages").performClick()
-        composeRule.onNodeWithText("Insert").assertIsDisplayed()
-        composeRule.onNodeWithText("Replace").assertIsDisplayed()
-        composeRule.onNodeWithText("Extract").assertIsDisplayed()
-        composeRule.onNodeWithText("Reverse").assertIsDisplayed()
-        composeRule.onNodeWithText("Copy").assertIsDisplayed()
-        composeRule.onNodeWithText("Rotate").assertIsDisplayed()
-        composeRule.onNodeWithText("Delete").assertIsDisplayed()
+        composeRule.onNodeWithText("Insert").performClick()
+        composeRule.waitForIdle()
+        assertEquals(start + 1, doc.locked { doc.pageCount })
+        composeRule.onNodeWithText("Duplicate").performClick()
+        composeRule.waitForIdle()
+        assertEquals(start + 2, doc.locked { doc.pageCount })
+        composeRule.onNodeWithText("Delete").performClick()
+        composeRule.waitForIdle()
+        assertEquals(start + 1, doc.locked { doc.pageCount })
 
-        // 3. Switch to Content Editor and verify Text Properties sheet
-        composeRule.onNodeWithText("Docs Editor").performClick() // -> Annotations
-        composeRule.onNodeWithText("Annotations").performClick() // -> Content Editor
-        composeRule.onNodeWithText("Props").performClick()
-        composeRule.onNodeWithText("Text Properties").assertIsDisplayed()
+        // Annotate: the tool dock is there and the page navigation moves to the next page.
+        composeRule.onNodeWithText("Annotate").performClick()
+        composeRule.onNodeWithText("Rectangle").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("›").performClick()
+        composeRule.onNodeWithText("2 / ${start + 1}").assertIsDisplayed()
 
         doc.close()
     }

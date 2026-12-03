@@ -22,7 +22,7 @@ public final class NexPdfAndroidTest {
         String html = "<h1>NexPDF Android SDK</h1><p>Native ARM64 Rust engine via JNI.</p>"
             + "<table><tr><th>Feature</th><th>Status</th></tr><tr><td>Annotations</td><td>OK</td></tr></table>";
         long doc = NexPdfJni.fromHtml(html);
-        check(doc != 0L, "fromHtml returned valid native handle");
+        check(doc != 0L, "fromHtml returned valid native handle: " + NexPdfJni.lastError());
 
         try {
             check(NexPdfJni.pageCount(doc) == 1, "initial pageCount == 1");
@@ -73,7 +73,16 @@ public final class NexPdfAndroidTest {
         }
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
+        // Creating and editing documents needs a license: NEXPDF_LICENSE is a key or license.xml
+        // for $NEXPDF_PLATFORM (default "server") and $NEXPDF_APP_ID (default "nexpdf-webviewer").
+        String key = System.getenv("NEXPDF_LICENSE");
+        if (key != null && !key.isEmpty()) {
+            if (!key.startsWith("NEX") && !key.trim().startsWith("<")) key = java.nio.file.Files.readString(java.nio.file.Paths.get(key));
+            int state = NexPdfJni.licenseActivate(key, System.getenv().getOrDefault("NEXPDF_PLATFORM", "server"),
+                System.getenv().getOrDefault("NEXPDF_APP_ID", "nexpdf-webviewer"));
+            check(state >= 1, "license activation returned " + state);
+        }
         runAllTests();
     }
 }
